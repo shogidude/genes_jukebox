@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native local player verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native architecture
+        run: test "$(uname -m)" = arm64
+      - name: Set up pinned source dependencies
+        run: ./scripts/setup.sh
+      - name: Build, test, package, and relocate
+        run: ./scripts/build.sh && ./scripts/test.sh && .tools/bin/python scripts/package.py && .tools/bin/python scripts/packaged_smoke.py
+      - name: Cocoa appearance and keyboard checks
+        run: QT_QPA_PLATFORM=cocoa build/gene-ui-tests windowAndKeyboard scanReviewAndIntegrity
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native architecture
+        run: test "$(uname -m)" = x86_64
+      - name: Install system build and declared desktop libraries
+        run: sudo ./scripts/linux-prerequisites.sh
+      - name: Set up pinned source dependencies
+        run: ./scripts/setup.sh
+      - name: Build, test, package, and relocate
+        env:
+          IMAGEIO_FFMPEG_EXE: /usr/bin/ffmpeg
+        run: ./scripts/build.sh && ./scripts/test.sh && .tools/bin/python scripts/package.py && .tools/bin/python scripts/packaged_smoke.py
+      - name: X11 desktop appearance and keyboard checks
+        run: xvfb-run -a env QT_QPA_PLATFORM=xcb build/gene-ui-tests windowAndKeyboard scanReviewAndIntegrity

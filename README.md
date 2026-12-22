@@ -1,0 +1,44 @@
+# Gene’s Jukebox
+
+An offline desktop music player for macOS and Linux. Original code is licensed under Apache-2.0. The full implementation and acceptance contract is `Genes_Jukebox_Design.md`; current verification status is in `PROGRESS.md` and `docs/verification.md`.
+
+The player starts with an empty local library. Choose **Scan Selected Folders…**, select exact directories, review the results, and **Add Selected**. Scans include subfolders by default; uncheck **Include subfolders** for a folder-only scan. It never discovers music on launch. **Open for Playback…** plays a file once without keeping it in the library or history. Music files are never edited, renamed, moved, or deleted.
+
+Double-click a song or select it and press Return to play from that row through the rest of the displayed list, using the current filters and sort. Selecting several songs plays only that selection. Shuffle, repeat, and Stop After This Track still follow their chosen settings.
+
+Personal packages are in `dist/`; launch the Mac app with `open 'dist/personal-darwin-arm64/Gene’s Jukebox.app'`. Unpack the Linux archive on Ubuntu 24.04 x86-64 and run `./personal-linux-x86_64/genes-jukebox`. Checksums are in `dist/SHA256SUMS`. Linux was exercised under x86-64 emulation; physical Linux audio remains unverified.
+
+Build commands, from the checkout:
+
+```sh
+./scripts/setup.sh                                  # pinned workspace dependencies
+./scripts/build.sh                                  # native Release build
+./scripts/test.sh                                   # fixtures and automated tests
+.tools/bin/python scripts/package.py                # personal native package in dist/
+.tools/bin/python scripts/packaged_smoke.py          # isolated packaged verification
+./scripts/verify.sh                                 # complete local sequence
+```
+
+On Ubuntu, first run `sudo ./scripts/linux-prerequisites.sh`. The tested compilers are Apple Clang 21 on macOS 26.6.2 arm64 and GCC 13.3 on Ubuntu 24.04.5 x86-64. The macOS deployment target is 13.0, but older systems and Intel Macs have not been exercised.
+
+On macOS, the build executable is:
+
+```sh
+./build/genes-jukebox.app/Contents/MacOS/genes-jukebox
+```
+
+Use a separate writable application directory for a portable profile:
+
+```sh
+./build/genes-jukebox.app/Contents/MacOS/genes-jukebox --profile /absolute/app-profile --create-profile
+```
+
+Omit `--create-profile` on later launches. A missing explicit profile is not recreated. `--read-only` allows browsing an existing read-only profile. Store profiles outside the music tree. Backups include private paths and listening history; music recordings require their own backup.
+
+Keyboard defaults: Ctrl/Cmd+O opens once, Ctrl/Cmd+F searches, Ctrl/Cmd+N creates a playlist from the selection, Ctrl/Cmd+I opens details, Ctrl/Cmd+Z undoes, Space plays/pauses, Return plays the selection, and Alt+Up/Down reorders a playlist occurrence. Preferences provides shortcut remapping, output selection, text and row size, themes, and optional scheduled backups. Full instructions are bundled under Help and in [offline help](docs/help.md).
+
+No local listening data is transmitted. The standalone build contains no Spotify adapter; unresolved permission prerequisites and excluded features are documented in [the Spotify review](docs/spotify-review.md). No Spotify account is needed. No service signup, publication, public signing, or notarization is performed.
+
+Dependencies are built from retained source archives and pinned checksums. The test fixture encoder is separate from the shipped decoder. See [third-party notices](THIRD_PARTY_NOTICES.md) and [replacement instructions](docs/relinking.md). Artifacts are personal builds pending a complete distribution review; no legal clearance is claimed.
+
+If a track is missing, choose **Locate File…**. If playback reports a changed/disconnected output, choose a device explicitly and then press Play. If an explicit profile is missing, mount or locate it; do not create a replacement over the intended profile. A corrupt backup is rejected before restoration, and a rollback copy is kept for a valid restore.

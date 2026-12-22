@@ -1,0 +1,22 @@
+{
+  "qtbase-everywhere-src-6.12.1.tar.xz": {
+    "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz",
+    "sha256": "cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53"
+  },
+  "ffmpeg-9.1.tar.xz": {
+    "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+    "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+  },
+  "libebur128-1.2.6.tar.gz": {
+    "url": "https://github.com/jiixyj/libebur128/archive/refs/tags/v1.2.6.tar.gz",
+    "sha256": "baa7fc293a3d4651e244d8022ad03ab797ca3c2ad8442c43199afe8059faa613"
+  },
+  "miniaudio-0.11.26.tar.gz": {
+    "url": "https://github.com/mackron/miniaudio/archive/refs/tags/0.11.26.tar.gz",
+    "sha256": "838ba55a21c9142adf7b76bdc4351e5cd8b7ae128f46b25ec25f94ae9969c600"
+  },
+  "sqlite-amalgamation-3550000.zip": {
+    "url": "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip",
+    "sha256": "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+  }
+}

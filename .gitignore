@@ -1,0 +1,82 @@
+# Workspace dependencies, build products, and generated test media.
+.deps/
+.tools/
+build*/
+dist/
+.test-profiles/
+tests/fixtures/
+*.user
+.DS_Store
+__pycache__/
+
+# Raw local verification can contain personal paths, screenshots, or music
+# compatibility details. Keep it locally; share only reviewed summaries.
+/docs/evidence/
+
+# Portable profiles, private databases, backups, and playlist path exports.
+profiles/
+.profiles/
+private_files/
+private-data/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.gene-backup
+profile.lock
+*.[mM]3[uU]
+*.[mM]3[uU]8
+*.log
+*.log.*
+
+# Local environment files, credentials, and private signing material.
+.env
+.env.*
+.secrets/
+.credentials/
+credentials.json
+secrets.json
+tokens.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+
+# Personal media must not be accidentally staged, even outside fixture folders.
+*.[mM][pP]3
+*.[oO][gG][gG]
+*.[oO][gG][aA]
+*.[oO][pP][uU][sS]
+*.[fF][lL][aA][cC]
+*.[wW][aA][vV]
+*.[wW][aA][vV][eE]
+*.[aA][iI][fF]
+*.[aA][iI][fF][fF]
+*.[aA][iI][fF][cC]
+*.[mM]4[aA]
+*.[mM][pP]4
+*.[aA][aA][cC]
+*.[aA][lL][aA][cC]
+*.[wW][mM][aA]
+*.[wW][vV]
+*.[aA][pP][eE]
+*.[mM][pP][cC]
+*.[mM][pP][pP]
+*.[mM][pP]+
+*.[tT][tT][aA]
+*.[cC][aA][fF]
+*.[mM][pP]2
+*.[sS][pP][xX]
+*.[dD][sS][fF]
+*.[dD][fF][fF]
+*.[mM][kK][aA]
+*.[wW][eE][bB][mM]
+*.[pP][cC][mM]
+*.[fF]32
+
+# Original generated HE-AAC signal, with provenance in tests/assets/README.md.
+!/tests/assets/generated-he-aac.m4a
