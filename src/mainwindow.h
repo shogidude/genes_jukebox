@@ -32,7 +32,7 @@ private:
   AudioEngine audio;
   Queue queue;
   SourceBoundary boundary;
-  QTreeWidget *sidebar;
+  QTreeWidget *sidebar, *browseGroups;
   QTableView *table;
   TrackModel *model;
   QLineEdit *search;
@@ -40,7 +40,7 @@ private:
   QListWidget *genres, *artists, *albums;
   QLineEdit *year, *folder;
   QWidget *browser;
-  QLabel *now, *clock, *status, *cover;
+  QLabel *now, *clock, *status, *cover, *viewHeading;
   QSlider *seek, *volume;
   QPushButton *playButton;
   QDockWidget *draftDock;
@@ -60,6 +60,8 @@ private:
   bool stopBoundary = false, pendingFailedTrack = false;
   QSet<QString> failedOccurrences;
   QString view = "Music", collection;
+  QString browseValue;
+  bool browseFiltered = false;
   Id playlistId = 0;
   QStringList selectedFacets;
   QVector<Id> beforeSearch;
@@ -82,6 +84,10 @@ private:
   void menus();
   void buildUi();
   void refreshSidebar();
+  void syncSidebarSelection();
+  void refreshBrowseGroups();
+  void clearViewFilters();
+  Query viewQuery() const;
   void filter();
   void facets();
   QVector<Id> selected() const;

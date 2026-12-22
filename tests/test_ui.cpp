@@ -97,6 +97,205 @@ private slots:
         "/large-text-window.png"));
     large.close();
   }
+  void sidebarNavigation() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    QVector<Track> tracks;
+    for (int i = 0; i < 5; ++i) {
+      Track t;
+      t.title = QStringList{"Second Song", "First Song", "Deluxe Song",
+                            "Uncredited Song", "Other Song"}[i];
+      t.artist = QStringList{"Zulu", "Zulu", "Alpha", "", "All"}[i];
+      t.albumArtist = t.artist;
+      t.album = i < 3 ? "Shared Title" : "Quiet Record";
+      t.edition = i == 2 ? "Deluxe" : "";
+      t.releaseKey = QStringList{"zulu-original", "zulu-original",
+                                 "alpha-deluxe", "unknown", "other"}[i];
+      t.path = "/fictional-library/" +
+               QStringList{"First/second.flac", "First/Disc 1/first.flac",
+                           "Second/deluxe.flac", "Second/uncredited.flac",
+                           "Third/other.flac"}[i];
+      t.genre = i < 2 ? "Jazz" : "Ambient";
+      t.year = 2000 + i;
+      t.disc = 1;
+      t.track = i == 0 ? 2 : 1;
+      t.duration = 180;
+      t.favorite = i == 1 || i == 2;
+      t.plays = i == 0 ? 1 : 0;
+      t.position = i == 1 ? 15 : 0;
+      tracks << t;
+    }
+    auto ids = db.import(tracks, false);
+    db.createPlaylist("Repeated List", {ids[2], ids[0], ids[2]});
+    db.createPlaylist("Smart Alpha", {}, {{"search", "artist:Alpha"}});
+    db.saveCollection("Weekend", {"zulu-original"});
+    db.saveCollection("Deluxe", {"alpha-deluxe"});
+    MainWindow window(db, true);
+    window.show();
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+    QTreeWidget *sidebar = nullptr;
+    for (auto tree : window.findChildren<QTreeWidget *>())
+      if (tree->accessibleName() == "Library sidebar")
+        sidebar = tree;
+    auto groups = window.findChild<QTreeWidget *>("browseGroups");
+    auto heading = window.findChild<QLabel *>("viewHeading");
+    QVERIFY(sidebar && groups && heading);
+    auto visibleIds = [&] {
+      QVector<Id> result;
+      auto model = window.trackTable()->model();
+      for (int row = 0; row < model->rowCount(); ++row)
+        result << model->index(row, 0).data(Qt::UserRole).toLongLong();
+      return result;
+    };
+    auto navigate = [&](const QString &name, bool keyboard = false) {
+      auto found =
+          sidebar->findItems(name, Qt::MatchExactly | Qt::MatchRecursive);
+      QCOMPARE(found.size(), 1);
+      sidebar->scrollToItem(found[0]);
+      if (keyboard) {
+        sidebar->setCurrentItem(found[0]);
+        sidebar->setFocus();
+        QTest::keyClick(sidebar, Qt::Key_Return);
+      } else
+        QTest::mouseClick(sidebar->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          sidebar->visualItemRect(found[0]).center());
+      QCoreApplication::processEvents();
+    };
+    auto chooseGroup = [&](const QString &key) {
+      QTreeWidgetItem *item = nullptr;
+      for (int row = 1; row < groups->topLevelItemCount(); ++row)
+        if (groups->topLevelItem(row)->data(0, Qt::UserRole).toString() == key)
+          item = groups->topLevelItem(row);
+      QVERIFY(item);
+      groups->scrollToItem(item);
+      QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        groups->visualItemRect(item).center());
+      QCoreApplication::processEvents();
+    };
+    QCOMPARE(visibleIds(), ids);
+    QCOMPARE(sidebar->currentItem()->text(0), "Music");
+    QVERIFY(groups->isHidden());
+    navigate("Artists");
+    QVERIFY(groups->isVisible());
+    QVERIFY(heading->text().startsWith("Artists"));
+    QCOMPARE(groups->topLevelItemCount(), 5);
+    chooseGroup("zulu");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    QCOMPARE(groups->currentItem()->text(1), "2");
+    for (auto list : window.findChildren<QListWidget *>())
+      if (list->accessibleName() == "Album filter") {
+        QCOMPARE(list->count(), 2);
+        QCOMPARE(list->item(1)->text(), "Shared Title");
+      }
+    window.refresh();
+    QCOMPARE(sidebar->currentItem()->text(0), "Artists");
+    QCOMPARE(groups->currentItem()->data(0, Qt::UserRole).toString(), "zulu");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    QVERIFY(window.grab().save(
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+        "/artists-browser.png"));
+    chooseGroup("");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[3]}));
+    chooseGroup("all");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[4]}));
+    chooseGroup("zulu");
+    window.searchField()->setText("Other");
+    QTRY_COMPARE(visibleIds(), QVector<Id>({ids[4]}));
+    QVERIFY(groups->isHidden());
+    QCOMPARE(heading->text(), "Search results · Entire library");
+    window.searchField()->clear();
+    QTRY_COMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    QVERIFY(groups->isVisible());
+    for (auto combo : window.findChildren<QComboBox *>())
+      if (combo->accessibleName() == "Search scope")
+        combo->setCurrentIndex(1);
+    window.searchField()->setText("Other");
+    QTRY_VERIFY(visibleIds().isEmpty());
+    navigate("Music");
+    QCOMPARE(visibleIds(), ids);
+    QVERIFY(window.searchField()->text().isEmpty());
+    QVERIFY(groups->isHidden());
+    navigate("Albums", true);
+    QCOMPARE(groups->topLevelItemCount(), 5);
+    chooseGroup("zulu-original");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    chooseGroup("alpha-deluxe");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2]}));
+    QVERIFY(groups->currentItem()->text(0).contains("Deluxe"));
+    window.resize(850, 650);
+    QTest::qWait(100);
+    QVERIFY(window.grab().save(
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+        "/albums-browser-small.png"));
+    for (auto edit : window.findChildren<QLineEdit *>())
+      if (edit->accessibleName() == "Year filter")
+        edit->setText("1900");
+    QTRY_VERIFY(visibleIds().isEmpty());
+    navigate("Music");
+    QCOMPARE(visibleIds(), ids);
+    navigate("Favorites");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[2]}));
+    navigate("Never Played");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[2], ids[3], ids[4]}));
+    navigate("Unfinished");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1]}));
+    navigate("Not in Playlists");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[3], ids[4]}));
+    navigate("Folders");
+    chooseGroup("/fictional-library/First");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[0], ids[1]}));
+    QCOMPARE(groups->currentItem()->text(1), "2");
+    navigate("/fictional-library/Second");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2], ids[3]}));
+    QVERIFY(groups->isHidden());
+    navigate("Album Collections");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2], ids[1], ids[0]}));
+    chooseGroup("Weekend");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    navigate("Deluxe");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2]}));
+    navigate("Repeated List");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2], ids[0], ids[2]}));
+    navigate("Smart Alpha");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[2]}));
+    navigate("Artists");
+    chooseGroup("zulu");
+    navigate("Up Next");
+    QVERIFY(window.findChild<QDockWidget *>("queueDock")->isVisible());
+    QCOMPARE(sidebar->currentItem()->text(0), "Artists");
+    for (const auto &name : {"History", "Playlists", "Smart Playlists"}) {
+      QString opened;
+      QTimer::singleShot(50, [&] {
+        auto dialog =
+            qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog) {
+          opened = dialog->windowTitle();
+          dialog->reject();
+        }
+      });
+      navigate(name);
+      QCOMPARE(opened, QString(name) == "History" ? "Private Listening History"
+                                                  : "Manage Playlists");
+      QCOMPARE(sidebar->currentItem()->text(0), "Artists");
+      QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
+    }
+    db.setSetting("startup", "Last local session");
+    window.close();
+    MainWindow reopened(db, true);
+    auto restored = reopened.findChild<QTreeWidget *>("browseGroups");
+    QCOMPARE(restored->currentItem()->data(0, Qt::UserRole).toString(), "zulu");
+    QCOMPARE(reopened.trackTable()->model()->rowCount(), 2);
+    QCOMPARE(reopened.trackTable()
+                 ->model()
+                 ->index(0, 0)
+                 .data(Qt::UserRole)
+                 .toLongLong(),
+             ids[1]);
+    QVERIFY(!reopened.engine().playing());
+    reopened.close();
+  }
   void playFromDisplayedTrack_data() {
     QTest::addColumn<bool>("playlist");
     QTest::addColumn<int>("selectionCount");

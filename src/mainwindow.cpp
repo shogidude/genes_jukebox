@@ -18,13 +18,15 @@ MainWindow::MainWindow(Library &d, bool test) : db(d), audio(test) {
   buildUi();
   menus();
   applyTheme();
-  refreshSidebar();
-  facets();
   view = db.setting("startup", "Music").toString();
   if (view == "Last local session") {
     view = db.setting("lastView", "Music").toString();
     playlistId = db.setting("lastPlaylist", 0).toInteger();
     collection = db.setting("lastCollection").toString();
+    browseValue = db.setting("lastBrowseValue").toString();
+    browseFiltered = db.setting("lastBrowseFiltered", false).toBool();
+    if (view == "Folder")
+      folder->setText(db.setting("lastFolder").toString());
     if (playlistId) {
       try {
         db.playlist(playlistId);
@@ -34,6 +36,12 @@ MainWindow::MainWindow(Library &d, bool test) : db(d), audio(test) {
       }
     }
   }
+  if (QStringList{"History", "Up Next", "Playlists", "Smart Playlists"}
+          .contains(view))
+    view = "Music";
+  refreshSidebar();
+  refreshBrowseGroups();
+  facets();
   restoreLayout();
   auto state = db.setting("windowState").toString();
   if (!state.isEmpty())
@@ -292,6 +300,11 @@ void MainWindow::buildUi() {
   });
   connect(newList, &QPushButton::clicked, this,
           [this] { guarded([&] { newPlaylist(); }); });
+  viewHeading = new QLabel;
+  viewHeading->setObjectName("viewHeading");
+  viewHeading->setWordWrap(true);
+  viewHeading->setStyleSheet("font-weight: 600;");
+  rightLayout->addWidget(viewHeading);
   browser = new QWidget;
   auto *bl = new QVBoxLayout(browser);
   bl->setContentsMargins(0, 0, 0, 0);
@@ -331,6 +344,30 @@ void MainWindow::buildUi() {
   connect(year, &QLineEdit::textChanged, this, [this] { filterTimer.start(); });
   connect(folder, &QLineEdit::textChanged, this,
           [this] { filterTimer.start(); });
+  year->setAccessibleName("Year filter");
+  folder->setAccessibleName("Folder filter");
+  auto *trackBrowser = new QSplitter;
+  trackBrowser->setObjectName("trackBrowser");
+  browseGroups = new QTreeWidget;
+  browseGroups->setObjectName("browseGroups");
+  browseGroups->setAccessibleName("Browse groups");
+  browseGroups->setRootIsDecorated(false);
+  browseGroups->setMinimumWidth(200);
+  browseGroups->setMaximumWidth(360);
+  browseGroups->setUniformRowHeights(true);
+  trackBrowser->addWidget(browseGroups);
+  connect(browseGroups, &QTreeWidget::currentItemChanged, this,
+          [this](QTreeWidgetItem *item) {
+            if (!item || updating)
+              return;
+            guarded([&] {
+              browseFiltered = item->data(0, Qt::UserRole).isValid();
+              browseValue = item->data(0, Qt::UserRole).toString();
+              clearViewFilters();
+              facets();
+              filter();
+            });
+          });
   table = new QTableView;
   table->setObjectName("trackTable");
   table->setAccessibleName("Tracks");
@@ -357,7 +394,10 @@ void MainWindow::buildUi() {
   for (int i = 10; i < model->columnCount(); ++i)
     table->hideColumn(i);
   table->setMinimumHeight(180);
-  rightLayout->addWidget(table, 1);
+  trackBrowser->addWidget(table);
+  trackBrowser->setStretchFactor(1, 1);
+  trackBrowser->setSizes({270, 800});
+  rightLayout->addWidget(trackBrowser, 1);
   connect(table, &QTableView::doubleClicked, this,
           [this] { guarded([&] { playSelection(); }); });
   connect(table->horizontalHeader(), &QHeaderView::sectionClicked, this,
@@ -725,10 +765,13 @@ void MainWindow::menus() {
   action(l, "Find Playlists…", "", [&] { finder(); });
   action(l, "Add Albums to Collection…", "", [&] {
     Dialogs::collections(this, db, selected());
-    refreshSidebar();
+    refresh();
   });
   action(l, "Edit Album Collection…", "", [&] {
-    if (collection.isEmpty())
+    const auto collectionName = view == "Album Collections" && browseFiltered
+                                    ? browseValue
+                                    : collection;
+    if (collectionName.isEmpty())
       throw Error("Open an album collection first.");
     QDialog d(this);
     d.setWindowTitle("Edit Album Collection");
@@ -736,7 +779,7 @@ void MainWindow::menus() {
     auto *list = new QListWidget;
     list->setDragDropMode(QAbstractItemView::InternalMove);
     list->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    for (auto key : db.collections().value(collection)) {
+    for (auto key : db.collections().value(collectionName)) {
       Query q;
       q.where += " AND release_key=?";
       q.parameters << key;
@@ -775,8 +818,8 @@ void MainWindow::menus() {
       QStringList keys;
       for (int i = 0; i < list->count(); ++i)
         keys << list->item(i)->data(Qt::UserRole).toString();
-      db.saveCollection(collection, keys);
-      filter();
+      db.saveCollection(collectionName, keys);
+      refresh();
     }
   });
   action(l, "Check Album…", "", [&] {
@@ -946,6 +989,11 @@ QVector<Id> MainWindow::selected() const {
 }
 void MainWindow::refreshSidebar() {
   updating = true;
+  QSet<QString> expanded;
+  for (QTreeWidgetItemIterator it(sidebar); *it; ++it)
+    if ((*it)->isExpanded())
+      expanded.insert((*it)->data(0, Qt::UserRole).toString() + "/" +
+                      (*it)->data(0, Qt::UserRole + 1).toString());
   sidebar->clear();
   for (auto name : {"Music", "Albums", "Album Collections", "Artists",
                     "Favorites", "Folders", "Up Next", "History",
@@ -959,20 +1007,15 @@ void MainWindow::refreshSidebar() {
         c->setData(0, Qt::UserRole + 1, collection);
       }
     if (QString(name) == "Folders") {
-      for (auto r :
-           db.sql("SELECT DISTINCT path FROM tracks WHERE removed=0")) {
-        QString path = QFileInfo(r[0].toString()).absolutePath();
-        bool exists = false;
-        for (int k = 0; k < i->childCount(); ++k)
-          if (i->child(k)->text(0) == path) {
-            exists = true;
-            break;
-          }
-        if (!exists) {
-          auto *c = new QTreeWidgetItem(i, {path});
-          c->setData(0, Qt::UserRole, "Folder");
-          c->setData(0, Qt::UserRole + 1, path);
-        }
+      QSet<QString> paths;
+      for (auto r : db.sql("SELECT path FROM tracks WHERE removed=0"))
+        paths.insert(QFileInfo(r[0].toString()).absolutePath());
+      auto sorted = paths.values();
+      std::sort(sorted.begin(), sorted.end());
+      for (const auto &path : sorted) {
+        auto *c = new QTreeWidgetItem(i, {path});
+        c->setData(0, Qt::UserRole, "Folder");
+        c->setData(0, Qt::UserRole + 1, path);
       }
     }
   }
@@ -988,75 +1031,245 @@ void MainWindow::refreshSidebar() {
   }
   regular->setExpanded(true);
   smart->setExpanded(true);
+  for (QTreeWidgetItemIterator it(sidebar); *it; ++it)
+    if (expanded.contains((*it)->data(0, Qt::UserRole).toString() + "/" +
+                          (*it)->data(0, Qt::UserRole + 1).toString()))
+      (*it)->setExpanded(true);
+  syncSidebarSelection();
   updating = false;
 }
+void MainWindow::syncSidebarSelection() {
+  for (QTreeWidgetItemIterator it(sidebar); *it; ++it) {
+    auto *item = *it;
+    if (item->data(0, Qt::UserRole).toString() != view)
+      continue;
+    auto detail = item->data(0, Qt::UserRole + 1);
+    if ((view == "Playlist" && detail.toLongLong() != playlistId) ||
+        (view == "Collection" && detail.toString() != collection) ||
+        (view == "Folder" && detail.toString() != folder->text()))
+      continue;
+    sidebar->setCurrentItem(item);
+    for (auto parent = item->parent(); parent; parent = parent->parent())
+      parent->setExpanded(true);
+    return;
+  }
+}
+void MainWindow::clearViewFilters() {
+  QSignalBlocker searchBlock(search), yearBlock(year), folderBlock(folder);
+  search->clear();
+  year->clear();
+  folder->clear();
+  searching = false;
+  beforeSearch.clear();
+  for (auto list : {genres, artists, albums}) {
+    QSignalBlocker block(list);
+    list->setCurrentRow(0);
+  }
+  filterTimer.stop();
+  facetTimer.stop();
+}
+void MainWindow::refreshBrowseGroups() {
+  QSignalBlocker block(browseGroups);
+  browseGroups->clear();
+  bool visible =
+      QStringList{"Artists", "Albums", "Album Collections", "Folders"}.contains(
+          view);
+  browseGroups->setVisible(visible);
+  if (!visible)
+    return;
+  QString noun = view == "Artists"   ? "Artist"
+                 : view == "Albums"  ? "Album / artist"
+                 : view == "Folders" ? "Indexed folder"
+                                     : "Collection";
+  browseGroups->setHeaderLabels({noun, "Tracks"});
+  browseGroups->header()->setStretchLastSection(false);
+  browseGroups->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+  browseGroups->header()->setSectionResizeMode(1,
+                                               QHeaderView::ResizeToContents);
+  auto all = new QTreeWidgetItem(browseGroups, {"All " + view.toLower()});
+  auto add = [&](const QString &key, const QString &title, int count) {
+    auto item =
+        new QTreeWidgetItem(browseGroups, {title, QString::number(count)});
+    item->setData(0, Qt::UserRole, key);
+    item->setToolTip(0, title);
+    return item;
+  };
+  if (view == "Artists") {
+    auto rows = db.sql(
+        "SELECT gene_fold(coalesce(json_extract(data,'$.artist'),'')), "
+        "min(coalesce(json_extract(data,'$.artist'),'')),count(*) FROM tracks "
+        "WHERE removed=0 GROUP BY 1 ORDER BY 1");
+    for (const auto &row : rows)
+      add(row[0].toString(),
+          row[1].toString().isEmpty() ? "Unknown artist" : row[1].toString(),
+          row[2].toInt());
+  } else if (view == "Albums") {
+    auto rows = db.sql(
+        "SELECT release_key,min(json_extract(data,'$.album')),"
+        "min(coalesce(nullif(json_extract(data,'$.albumArtist'),''),"
+        "json_extract(data,'$.artist'))),min(json_extract(data,'$.edition')),"
+        "count(*) FROM tracks WHERE removed=0 GROUP BY release_key "
+        "ORDER BY "
+        "gene_fold(min(json_extract(data,'$.album'))),2,3,4,release_key");
+    for (const auto &row : rows) {
+      QString label =
+          row[1].toString().isEmpty() ? "Unknown album" : row[1].toString();
+      if (!row[2].toString().isEmpty())
+        label += " · " + row[2].toString();
+      if (!row[3].toString().isEmpty())
+        label += " · " + row[3].toString();
+      add(row[0].toString(), label, row[4].toInt());
+    }
+  } else if (view == "Album Collections") {
+    const auto collections = db.collections();
+    for (auto it = collections.begin(); it != collections.end(); ++it)
+      add(it.key(), it.key(), db.collectionTracks(it.key()).size());
+  } else {
+    QMap<QString, int> paths;
+    for (const auto &row : db.sql("SELECT path FROM tracks WHERE removed=0"))
+      ++paths[QFileInfo(row[0].toString()).absolutePath()];
+    const auto direct = paths;
+    for (auto it = direct.begin(); it != direct.end(); ++it) {
+      auto parent = QFileInfo(it.key()).absolutePath();
+      while (parent != it.key()) {
+        if (paths.contains(parent))
+          paths[parent] += it.value();
+        const auto next = QFileInfo(parent).absolutePath();
+        if (next == parent)
+          break;
+        parent = next;
+      }
+    }
+    for (auto it = paths.begin(); it != paths.end(); ++it)
+      add(it.key(), it.key(), it.value());
+  }
+  auto selected = all;
+  if (browseFiltered)
+    for (int row = 1; row < browseGroups->topLevelItemCount(); ++row) {
+      auto item = browseGroups->topLevelItem(row);
+      if (item->data(0, Qt::UserRole).toString() == browseValue)
+        selected = item;
+    }
+  browseFiltered = selected != all;
+  if (!browseFiltered)
+    browseValue.clear();
+  browseGroups->setCurrentItem(selected);
+}
 void MainWindow::selectView(QTreeWidgetItem *i) {
+  auto destination = i->data(0, Qt::UserRole).toString();
+  if (destination == "Up Next" || destination == "History" ||
+      destination == "Playlists" || destination == "Smart Playlists") {
+    if (destination == "Up Next")
+      queueDock->show();
+    else if (destination == "History")
+      Dialogs::history(this, db);
+    else
+      actions["Manage Playlists…"]->trigger();
+    syncSidebarSelection();
+    return;
+  }
   saveLayout();
-  view = i->data(0, Qt::UserRole).toString();
+  view = destination;
   playlistId = 0;
   collection.clear();
+  browseFiltered = false;
+  browseValue.clear();
+  clearViewFilters();
   if (view == "Playlist")
     playlistId = i->data(0, Qt::UserRole + 1).toLongLong();
   if (view == "Collection")
     collection = i->data(0, Qt::UserRole + 1).toString();
   if (view == "Folder")
     folder->setText(i->data(0, Qt::UserRole + 1).toString());
-  else
-    folder->clear();
-  if (view == "Up Next") {
-    queueDock->show();
-    return;
-  }
-  if (view == "History") {
-    Dialogs::history(this, db);
-    return;
-  }
-  if (view == "Playlists" || view == "Smart Playlists") {
-    actions["Manage Playlists…"]->trigger();
-    return;
-  }
+  if (view == "Folders" || view == "Album Collections")
+    i->setExpanded(true);
   restoreLayout();
+  refreshBrowseGroups();
+  facets();
   filter();
+}
+Query MainWindow::viewQuery() const {
+  Query q;
+  if (view == "Favorites")
+    q.where += " AND json_extract(data,'$.favorite')=1";
+  if (view == "Never Played")
+    q.where += " AND coalesce(json_extract(data,'$.plays'),0)=0";
+  if (view == "Unfinished")
+    q.where += " AND coalesce(json_extract(data,'$.position'),0)>0";
+  if (view == "Not in Playlists")
+    q.where +=
+        " AND NOT EXISTS(SELECT 1 FROM occurrences WHERE track_id=tracks.id)";
+  if (browseFiltered && view == "Artists") {
+    q.where += " AND gene_fold(coalesce(json_extract(data,'$.artist'),''))=?";
+    q.parameters << browseValue;
+  }
+  if (browseFiltered && view == "Albums") {
+    q.where += " AND release_key=?";
+    q.parameters << browseValue;
+  }
+  if (browseFiltered && view == "Folders") {
+    QString prefix = QDir::cleanPath(browseValue) + "/";
+    q.where += " AND substr(path,1,length(?))=?";
+    q.parameters << prefix << prefix;
+  }
+  return q;
 }
 void MainWindow::filter() {
   Query q = searchQuery(search->text());
   bool global = !search->text().isEmpty() && scope->currentIndex() == 0;
   if (!global) {
-    if (view == "Favorites")
-      q.where += " AND json_extract(data,'$.favorite')=1";
-    if (view == "Never Played")
-      q.where += " AND coalesce(json_extract(data,'$.plays'),0)=0";
-    if (view == "Unfinished")
-      q.where += " AND coalesce(json_extract(data,'$.position'),0)>0";
-    if (view == "Not in Playlists")
-      q.where +=
-          " AND NOT EXISTS(SELECT 1 FROM occurrences WHERE track_id=tracks.id)";
-  }
-  for (auto pair : {std::pair{genres, QString("genre")},
-                    {artists, QString("artist")},
-                    {albums, QString("album")}}) {
-    auto s = pair.first->currentItem() ? pair.first->currentItem()->text()
-                                       : QString();
-    if (!s.isEmpty() && s != "All") {
-      q.where += " AND gene_fold(json_extract(data,'$." + pair.second + "'))=?";
-      q.parameters << fold(s);
+    auto context = viewQuery();
+    q.where += " AND (" + context.where + ")";
+    q.parameters += context.parameters;
+    for (auto pair : {std::pair{genres, QString("genre")},
+                      {artists, QString("artist")},
+                      {albums, QString("album")}}) {
+      auto s = pair.first->currentItem() ? pair.first->currentItem()->text()
+                                         : QString();
+      if (!s.isEmpty() && s != "All") {
+        q.where +=
+            " AND gene_fold(json_extract(data,'$." + pair.second + "'))=?";
+        q.parameters << fold(s);
+      }
+    }
+    if (!year->text().isEmpty()) {
+      auto y = searchQuery("year:" + year->text());
+      q.where += " AND (" + y.where + ")";
+      q.parameters += y.parameters;
+    }
+    if (!folder->text().isEmpty()) {
+      q.where += " AND substr(path,1,length(?))=?";
+      QString prefix = QDir::cleanPath(folder->text()) + "/";
+      q.parameters << prefix << prefix;
     }
   }
-  if (!year->text().isEmpty()) {
-    auto y = searchQuery("year:" + year->text());
-    q.where += " AND (" + y.where + ")";
-    q.parameters += y.parameters;
-  }
-  if (!folder->text().isEmpty()) {
-    q.where += " AND substr(path,1,length(?))=?";
-    QString prefix = QDir::cleanPath(folder->text()) + "/";
-    q.parameters << prefix << prefix;
+  if (!global && (view == "Artists" || view == "Albums")) {
+    q.order = "gene_fold(json_extract(data,'$.album')),"
+              "release_key,json_extract(data,'$.disc'),json_extract(data,'$."
+              "track'),id";
+    if (view == "Artists")
+      q.order.prepend("gene_fold(json_extract(data,'$.artist')),");
   }
   double duration = 0;
   auto ids = db.select(q, &duration);
-  if (!global && (playlistId || !collection.isEmpty())) {
-    auto original =
-        playlistId ? db.resolve(playlistId) : db.collectionTracks(collection);
+  if (!global &&
+      (playlistId || !collection.isEmpty() || view == "Album Collections")) {
+    QVector<Id> original;
+    if (playlistId)
+      original = db.resolve(playlistId);
+    else if (!collection.isEmpty())
+      original = db.collectionTracks(collection);
+    else if (browseFiltered)
+      original = db.collectionTracks(browseValue);
+    else {
+      QSet<Id> seen;
+      for (const auto &name : db.collections().keys())
+        for (auto id : db.collectionTracks(name))
+          if (!seen.contains(id)) {
+            seen.insert(id);
+            original << id;
+          }
+    }
     if (search->text().isEmpty() && year->text().isEmpty() &&
         folder->text().isEmpty() &&
         (!genres->currentItem() || genres->currentItem()->text() == "All") &&
@@ -1081,10 +1294,35 @@ void MainWindow::filter() {
   if (sortColumn >= 0)
     model->sort(sortColumn, sortOrder);
   ids = model->ids;
+  QString title = view;
+  if (playlistId)
+    title = db.playlist(playlistId).name;
+  else if (!collection.isEmpty())
+    title = "Collection · " + collection;
+  else if (view == "Folder")
+    title = "Folder · " + folder->text();
+  if (browseFiltered && browseGroups->currentItem())
+    title += " · " + browseGroups->currentItem()->text(0);
+  else if (view == "Artists")
+    title += " · Choose an artist to browse their songs";
+  else if (view == "Albums")
+    title += " · Choose a release to browse its tracks";
+  else if (view == "Album Collections")
+    title += " · Choose a collection";
+  else if (view == "Folders")
+    title += " · Choose an indexed folder";
+  viewHeading->setText(global ? "Search results · Entire library" : title);
+  browseGroups->setVisible(
+      !global &&
+      QStringList{"Artists", "Albums", "Album Collections", "Folders"}.contains(
+          view));
   status->setText(
       ids.isEmpty()
-          ? "No tracks in this view. Scan selected folders or clear your "
-            "filters."
+          ? (view == "Album Collections" && db.collections().isEmpty()
+                 ? "No album collections yet. Select tracks in Music, then use "
+                   "Library → Add Albums to Collection…."
+                 : "No tracks in this view. Scan selected folders or clear "
+                   "your filters.")
           : QString("%1 tracks · %2").arg(ids.size()).arg(timeText(duration)));
   if (search->text().isEmpty() && searching) {
     QSet<Id> wanted(beforeSearch.begin(), beforeSearch.end());
@@ -1109,19 +1347,35 @@ void MainWindow::facets() {
   if (updating)
     return;
   updating = true;
-  QStringList clauses;
-  QVariantList args;
-  int n = 0;
+  auto context = viewQuery();
+  if (playlistId || !collection.isEmpty() || view == "Album Collections") {
+    QVector<Id> ids;
+    if (playlistId)
+      ids = db.resolve(playlistId);
+    else if (!collection.isEmpty())
+      ids = db.collectionTracks(collection);
+    else if (browseFiltered)
+      ids = db.collectionTracks(browseValue);
+    else
+      for (const auto &name : db.collections().keys())
+        ids += db.collectionTracks(name);
+    context.where += " AND id IN (SELECT value FROM json_each(?))";
+    context.parameters << QString::fromUtf8(
+        QJsonDocument(idsJson(ids)).toJson(QJsonDocument::Compact));
+  }
+  if (view == "Folder" && !folder->text().isEmpty()) {
+    const auto prefix = QDir::cleanPath(folder->text()) + "/";
+    context.where += " AND substr(path,1,length(?))=?";
+    context.parameters << prefix << prefix;
+  }
+  QStringList clauses{context.where};
+  QVariantList args = context.parameters;
   for (auto pair : {std::pair{genres, QString("genre")},
                     {artists, QString("artist")},
                     {albums, QString("album")}}) {
     auto *w = pair.first;
     QString chosen = w->currentItem() ? w->currentItem()->text() : "All";
-    QString where = "removed=0";
-    if (view == "Favorites")
-      where += " AND json_extract(data,'$.favorite')=1";
-    if (!clauses.isEmpty())
-      where += " AND " + clauses.join(" AND ");
+    QString where = clauses.join(" AND ");
     auto rows = db.sql("SELECT DISTINCT json_extract(data,'$." + pair.second +
                            "') FROM tracks WHERE " + where +
                            " ORDER BY 1 COLLATE NOCASE",
@@ -1133,16 +1387,18 @@ void MainWindow::facets() {
         w->addItem(r[0].toString());
     auto found = w->findItems(chosen, Qt::MatchExactly);
     w->setCurrentItem(found.isEmpty() ? w->item(0) : found[0]);
+    if (found.isEmpty())
+      chosen = "All";
     if (chosen != "All") {
       clauses << "gene_fold(json_extract(data,'$." + pair.second + "'))=?";
       args << fold(chosen);
     }
-    ++n;
   }
   updating = false;
 }
 void MainWindow::refresh() {
   refreshSidebar();
+  refreshBrowseGroups();
   facets();
   filter();
 }
@@ -2221,6 +2477,9 @@ void MainWindow::saveLayout() {
   db.setSetting("lastView", view);
   db.setSetting("lastPlaylist", playlistId);
   db.setSetting("lastCollection", collection);
+  db.setSetting("lastBrowseValue", browseValue);
+  db.setSetting("lastBrowseFiltered", browseFiltered);
+  db.setSetting("lastFolder", view == "Folder" ? folder->text() : QString());
   db.setSetting("sort/" + viewKey(), QJsonArray{sortColumn, int(sortOrder)});
   if (mini)
     db.setSetting("miniGeometry",

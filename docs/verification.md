@@ -14,6 +14,12 @@ The review dialog now offers **All**, **Selected**, and **Not selected** views w
 
 Starting a single selected song now queues the displayed list and begins at that row, continuing through its following rows in order when shuffle is off. Multiple selected rows still form a selection-only queue, and no selection plays the whole view. The `playFromDisplayedTrack` UI regression first reproduced the one-track queue failure. It exercises Albums with an active album filter and title sort, a repeated playlist occurrence, multiple selections, no selection, and an explicitly chosen first track with shuffle enabled. Each case renders production PCM through song boundaries to final EOF and checks current-song labels, queue occurrences, and listening history. Update-specific build and relocated-package evidence is retained locally under the Git-ignored `docs/evidence/album-playback/`.
 
+## Sidebar navigation update
+
+Music, Artists, and Albums previously shared the same presentation; sidebar switches also retained stale filters. Music now resets to all tracks. Dedicated group browsers select artists, distinct releases, collections, and indexed folders, while a heading identifies the active view. Group selections narrow the column browser too. Sidebar changes reset searches and filters, refresh preserves the active selection, and Last local session restores the chosen group or folder. Queue/history/management commands preserve the underlying library view.
+
+The `sidebarNavigation` production UI check uses fictional indexed paths and metadata. Mouse and keyboard actions verify every sidebar destination, same-title album separation, disc/track ordering, unknown artists and an artist literally named All, folder descendants, collection ordering, repeated playlists, smart playlists, view-specific subsets, search scope, stale-filter clearing, modal destinations, and paused startup restoration. Normal and 850×650 screenshots are inspected. The existing playback, keyboard, scan, soak, and 100,000-row filtering checks cover regressions. Evidence and relocated-package verification for this update are retained locally under Git-ignored `docs/evidence/sidebar-navigation/`.
+
 ## Environments and commands
 
 | Environment | Build / execution | Result and limit |
