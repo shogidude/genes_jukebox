@@ -7,7 +7,8 @@ class CoverDialog : public QDialog {
   Q_OBJECT
 public:
   CoverDialog(Library &, QVector<Id> selected, QVector<Id> view, bool bulk,
-              QWidget *parent = nullptr, CoverHttp::Transport = {});
+              QWidget *parent = nullptr, CoverHttp::Transport = {},
+              CoverLookup *background = nullptr);
   CoverLookup &lookup() { return service; }
   void stageLocal(const QString &); // Also used by the file picker.
 signals:
@@ -15,9 +16,10 @@ signals:
 
 private:
   Library &db;
-  CoverLookup service;
+  std::unique_ptr<CoverLookup> ownedService;
+  CoverLookup &service;
   QVector<Id> selectedTracks, viewTracks;
-  bool bulkMode, updating = false;
+  bool bulkMode, backgroundMode, updating = false;
   QTreeWidget *rows;
   QHash<Id, QTreeWidgetItem *> rowItems;
   QSet<Id> checkedItems;

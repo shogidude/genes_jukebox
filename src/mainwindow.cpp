@@ -13,7 +13,8 @@ const QString albumBrowseGroup =
     "CASE WHEN trim(coalesce(json_extract(data,'$.album'),''))='' "
     "THEN release_key ELSE '' END)";
 }
-MainWindow::MainWindow(Library &d, bool test) : db(d), audio(test) {
+MainWindow::MainWindow(Library &d, bool test, CoverHttp::Transport transport)
+    : db(d), audio(test), coverTransport(std::move(transport)) {
   setObjectName("GeneMainWindow");
   setWindowTitle("Gene’s Jukebox");
   resize(1280, 800);
@@ -125,9 +126,14 @@ MainWindow::MainWindow(Library &d, bool test) : db(d), audio(test) {
   tickTimer.start(50);
   facetTimer.setSingleShot(true);
   connect(&facetTimer, &QTimer::timeout, this, [this] { facets(); });
+  updateCover();
+  if (!db.readOnly() &&
+      !db.sql("SELECT 1 FROM cover_jobs WHERE slot=2 LIMIT 1").isEmpty())
+    backgroundCovers(); // Restore saved status, never start network requests.
 }
 MainWindow::~MainWindow() {
   closing = true;
+  resetCoverDownloads();
   analysisCancel = true;
   pendingAnalysis.clear();
   analysisWatcher.waitForFinished();
@@ -464,25 +470,78 @@ void MainWindow::buildUi() {
               status->setText(QString("%1 selected · %2")
                                   .arg(ids.size())
                                   .arg(timeText(duration)));
-            if (ids.size() == 1) {
-              QPixmap image;
-              image.loadFromData(db.coverImage(ids[0]));
-              if (image.isNull())
-                image.load(":/placeholder.png");
-              cover->setPixmap(image.scaled(72, 72, Qt::KeepAspectRatio,
-                                            Qt::SmoothTransformation));
-            }
+            updateCover();
           });
-  cover = new QLabel("♪");
+  cover = new QToolButton;
+  cover->setObjectName("albumCoverButton");
+  cover->setAccessibleName("Album cover actions");
   cover->setFixedSize(72, 72);
-  cover->setPixmap(QPixmap(":/placeholder.png").scaled(72, 72));
-  cover->setAlignment(Qt::AlignCenter);
+  cover->setIconSize(QSize(68, 68));
+  cover->setAutoRaise(true);
+  cover->setCursor(Qt::PointingHandCursor);
+  cover->setIcon(QIcon(":/placeholder.png"));
+  coverMenu = new QMenu(cover);
+  coverMenu->setObjectName("albumCoverMenu");
+  coverMenu->setToolTipsVisible(true);
+  automaticCoverAction = coverMenu->addAction("Download Cover Automatically");
+  automaticCoverAction->setObjectName("autoDownloadCover");
+  automaticCoverAction->setToolTip(
+      "Search MusicBrainz and download a missing cover in the background. "
+      "Clear matches are saved automatically; other results need review.");
+  replaceCoverAction = coverMenu->addAction("Choose / Replace Cover…");
+  replaceCoverAction->setObjectName("replaceDisplayedCover");
+  coverMenu->addSeparator();
+  auto *downloads = coverMenu->addAction("Background Downloads…");
+  downloads->setObjectName("reviewBackgroundCovers");
+  downloads->setEnabled(!db.readOnly());
+  pauseCoverAction = coverMenu->addAction("Pause Background Downloads");
+  pauseCoverAction->setObjectName("pauseBackgroundCovers");
+  connect(cover, &QToolButton::clicked, this, [this] {
+    guarded([&] {
+      // Freeze the pictured album while the menu is open, even if playback
+      // advances to another track before the listener chooses an action.
+      coverMenu->setProperty("trackId", displayedCoverTrack);
+      auto t = displayedCoverTrack ? db.track(displayedCoverTrack) : Track{};
+      bool editable = t.id > 0 && !t.removed && !db.readOnly();
+      automaticCoverAction->setEnabled(
+          editable && !t.album.trimmed().isEmpty() && !db.hasCover(t.id));
+      replaceCoverAction->setEnabled(editable);
+      pauseCoverAction->setEnabled(backgroundLookup &&
+                                   backgroundLookup->running());
+      coverMenu->popup(cover->mapToGlobal(QPoint(0, 0)));
+    });
+  });
+  connect(automaticCoverAction, &QAction::triggered, this, [this] {
+    guarded([&] {
+      auto id = coverMenu->property("trackId").toLongLong();
+      if (id > 0 && !db.readOnly())
+        backgroundCovers().enqueueAutomatic(coverAlbums(db, {id}, true));
+    });
+  });
+  connect(replaceCoverAction, &QAction::triggered, this, [this] {
+    guarded([&] {
+      showCoverDialog(false, {coverMenu->property("trackId").toLongLong()});
+    });
+  });
+  connect(downloads, &QAction::triggered, this,
+          [this] { guarded([&] { showBackgroundCovers(); }); });
+  connect(pauseCoverAction, &QAction::triggered, this, [this] {
+    if (backgroundLookup)
+      backgroundLookup->pause();
+  });
   auto *bottom = new QHBoxLayout;
   layout->addLayout(bottom);
   bottom->addWidget(cover);
   status = new QLabel("Your library is empty. Choose folders to get started.");
   status->setWordWrap(true);
   bottom->addWidget(status, 1);
+  coverActivity = new QToolButton;
+  coverActivity->setObjectName("backgroundCoverActivity");
+  coverActivity->setText("Cover downloads");
+  coverActivity->hide();
+  bottom->addWidget(coverActivity);
+  connect(coverActivity, &QToolButton::clicked, this,
+          [this] { guarded([&] { showBackgroundCovers(); }); });
   auto *q = new QPushButton("Up Next");
   auto *v = new QPushButton("Visualize");
   bottom->addWidget(q);
@@ -705,8 +764,13 @@ void MainWindow::menus() {
   action(f, "Quit", "Ctrl+Q", [&] { close(); });
   auto *e = menuBar()->addMenu("Edit");
   action(e, "Undo", "Ctrl+Z", [&] {
+    bool coverChange = db.undoLabel() == "Change album covers";
     db.undo();
-    refresh();
+    if (coverChange) {
+      updateCover();
+      table->viewport()->update();
+    } else
+      refresh();
   });
   action(e, "New Playlist from Selection", "Ctrl+N", [&] { newPlaylist(); });
   action(e, "Add to Playlist…", "Ctrl+Shift+A", [&] { addToPlaylists(); });
@@ -758,9 +822,7 @@ void MainWindow::menus() {
   auto covers = [this](bool bulk) {
     if (!bulk && selected().isEmpty())
       throw Error("Select a song from the album first.");
-    CoverDialog dialog(db, selected(), model->ids, bulk, this);
-    connect(&dialog, &CoverDialog::coversChanged, this, [this] { refresh(); });
-    dialog.exec();
+    showCoverDialog(bulk, selected());
   };
   action(l, "Find Missing Covers…", "", [covers] { covers(true); });
   action(l, "Change Album Cover…", "", [covers] { covers(false); });
@@ -1516,6 +1578,107 @@ void MainWindow::refresh() {
   refreshBrowseGroups();
   facets();
   filter();
+  updateCover();
+}
+void MainWindow::updateCover() {
+  auto ids = selected();
+  auto item = audio.currentItem();
+  displayedCoverTrack = ids.size() == 1                   ? ids[0]
+                        : item >= 0 && item < plan.size() ? plan[item].track.id
+                                                          : 0;
+  QPixmap image;
+  QString description = "Select a library song for album cover actions.";
+  if (displayedCoverTrack > 0) {
+    auto t = db.track(displayedCoverTrack);
+    if (t.removed)
+      displayedCoverTrack = 0;
+    else {
+      image.loadFromData(db.coverImage(displayedCoverTrack));
+      description = (t.album.isEmpty() ? "Unknown album" : t.album) + "\n" +
+                    (t.albumArtist.isEmpty() ? t.artist : t.albumArtist) +
+                    "\nClick for cover downloads and replacement.";
+    }
+  } else if (item >= 0 && item < plan.size()) {
+    image.loadFromData(plan[item].track.artwork);
+    description =
+        "One-time playback — import into the library to save a cover.";
+  }
+  if (image.isNull())
+    image.load(":/placeholder.png");
+  cover->setIcon(QIcon(image));
+  cover->setToolTip(db.readOnly() ? description + "\nProfile is read-only."
+                                  : description);
+  cover->setProperty("trackId", displayedCoverTrack);
+}
+CoverLookup &MainWindow::backgroundCovers() {
+  if (db.readOnly())
+    throw Error("Cover downloads need a writable library profile.");
+  if (!backgroundLookup) {
+    backgroundLookup =
+        std::make_unique<CoverLookup>(db, this, coverTransport, 2);
+    connect(backgroundLookup.get(), &CoverLookup::changed, this,
+            [this] { updateCoverActivity(); });
+    connect(backgroundLookup.get(), &CoverLookup::coversChanged, this, [this] {
+      updateCover();
+      table->viewport()->update();
+    });
+  }
+  updateCoverActivity();
+  return *backgroundLookup;
+}
+void MainWindow::updateCoverActivity() {
+  if (!backgroundLookup)
+    return;
+  coverActivity->setVisible(!backgroundLookup->jobIds().isEmpty());
+  coverActivity->setText(backgroundLookup->running() ? "Finding covers…"
+                                                     : "Cover results…");
+  coverActivity->setToolTip(backgroundLookup->progress());
+}
+void MainWindow::showCoverDialog(bool bulk, const QVector<Id> &tracks) {
+  if (db.readOnly())
+    throw Error("Cover changes need a writable library profile.");
+  auto &dialog = bulk ? bulkCoverDialog : singleCoverDialog;
+  if (bulk && dialog) {
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+    return;
+  }
+  if (dialog)
+    delete dialog.data();
+  dialog = new CoverDialog(db, tracks, model->ids, bulk, this, coverTransport);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  connect(dialog, &CoverDialog::coversChanged, this, [this] {
+    updateCover();
+    table->viewport()->update();
+  });
+  dialog->show();
+}
+void MainWindow::showBackgroundCovers() {
+  auto &lookup = backgroundCovers();
+  if (!backgroundCoverDialog) {
+    backgroundCoverDialog =
+        new CoverDialog(db, {}, {}, false, this, {}, &lookup);
+    backgroundCoverDialog->setObjectName("backgroundCoverDialog");
+    backgroundCoverDialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(backgroundCoverDialog, &CoverDialog::coversChanged, this, [this] {
+      updateCover();
+      table->viewport()->update();
+    });
+  }
+  backgroundCoverDialog->show();
+  backgroundCoverDialog->raise();
+  backgroundCoverDialog->activateWindow();
+}
+void MainWindow::resetCoverDownloads() {
+  if (backgroundLookup)
+    backgroundLookup->pause();
+  for (auto dialog :
+       {bulkCoverDialog, singleCoverDialog, backgroundCoverDialog})
+    if (dialog)
+      delete dialog.data();
+  backgroundLookup.reset();
+  coverActivity->hide();
 }
 void MainWindow::newPlaylist() {
   auto ids = selected();
@@ -1797,6 +1960,7 @@ void MainWindow::tick() {
             t.duration > 0 ? int(audio.position() * 10000 / t.duration) : 0);
       if (item != observedItem) {
         observedItem = item;
+        updateCover();
         for (int i = 0; i < queue.entries.size(); ++i)
           if (queue.entries[i].occurrence == plan[item].occurrence) {
             queue.start(i);
@@ -2488,11 +2652,16 @@ void MainWindow::restore() {
               .arg(info["history"].toInt()))) {
     audio.pause();
     wasPlaying = false;
+    // Nonmodal lookups may still be in flight. Cancel their callbacks before
+    // a restore can replace track/job IDs with unrelated records.
+    resetCoverDownloads();
     db.restore(path);
     queue.replace({});
     audio.load({});
     refresh();
     applyTheme();
+    if (!db.sql("SELECT 1 FROM cover_jobs WHERE slot=2 LIMIT 1").isEmpty())
+      backgroundCovers();
   }
 }
 void MainWindow::showVisualizer(bool ambient) {
@@ -2629,6 +2798,12 @@ void MainWindow::restoreLayout() {
   cover->setVisible(db.setting("cover", true).toBool());
 }
 void MainWindow::closeEvent(QCloseEvent *e) {
+  if (backgroundLookup)
+    backgroundLookup->pause();
+  for (auto dialog :
+       {bulkCoverDialog, singleCoverDialog, backgroundCoverDialog})
+    if (dialog)
+      dialog->close();
   audio.pause();
   wasPlaying = false;
   flushEvents();

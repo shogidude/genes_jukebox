@@ -255,8 +255,19 @@ QVector<QJsonObject> coverAlbums(Library &db, const QVector<Id> &scope,
                                  bool missingOnly) {
   QSet<Id> selected(scope.begin(), scope.end());
   QMap<QString, QVector<Track>> groups;
+  Query query;
+  if (scope.size() == 1) {
+    auto t = db.track(scope[0]);
+    query.where +=
+        " AND gene_fold(coalesce(json_extract(data,'$.album'),''))=?"
+        " AND gene_fold(coalesce(json_extract(data,'$.albumArtist'),''))=?"
+        " AND gene_fold(coalesce(json_extract(data,'$.edition'),''))=?"
+        " AND coalesce(json_extract(data,'$.year'),0)=?";
+    query.parameters = {fold(t.album), fold(t.albumArtist), fold(t.edition),
+                        t.year};
+  }
   // Folder is only an internal grouping boundary. It is never a search term.
-  for (auto id : db.select()) {
+  for (auto id : db.select(query)) {
     auto t = db.track(id);
     auto folder = QFileInfo(t.path).absolutePath();
     if (t.disc > 0 &&
@@ -400,8 +411,8 @@ QJsonArray coverCandidates(const QJsonObject &album,
   return limited;
 }
 CoverLookup::CoverLookup(Library &d, QObject *p, CoverHttp::Transport t,
-                         bool single)
-    : QObject(p), db(d), http(this, std::move(t)), slot(single ? 1 : 0) {
+                         int queueSlot)
+    : QObject(p), db(d), http(this, std::move(t)), slot(queueSlot) {
   db.sql("UPDATE cover_jobs SET state='Pending' WHERE state IN "
          "('Searching','Downloading') AND slot=?",
          {slot});
@@ -447,6 +458,41 @@ void CoverLookup::replaceJobs(const QVector<QJsonObject> &albums,
                 .arg(albums.size());
   emit changed();
 }
+void CoverLookup::enqueueAutomatic(const QVector<QJsonObject> &albums) {
+  if (albums.isEmpty())
+    return;
+  // A separate persistent queue leaves bulk searches and replacements intact.
+  // Repeated clicks on an album reuse its pending or downloaded result.
+  for (auto album : albums) {
+    auto tracks = jsonIds(album["tracks"].toArray());
+    std::sort(tracks.begin(), tracks.end());
+    Id existing = 0;
+    for (auto id : jobIds()) {
+      auto other = jsonIds(job(id)["tracks"].toArray());
+      std::sort(other.begin(), other.end());
+      if (tracks == other) {
+        existing = id;
+        break;
+      }
+    }
+    if (existing) {
+      auto old = job(existing);
+      auto state = old["state"].toString();
+      if (state == "Pending" || state == "Searching" ||
+          state == "Downloading" || state == "Ready")
+        continue;
+    }
+    album["onlyMissing"] = true;
+    album["autoApply"] = true;
+    if (existing)
+      save(existing, album, "Pending");
+    else
+      db.sql("INSERT INTO cover_jobs(data,slot) VALUES(?,?)",
+             {json(album), slot});
+  }
+  emit changed();
+  start();
+}
 void CoverLookup::start() {
   if (active)
     return;
@@ -491,7 +537,11 @@ void CoverLookup::next() {
   if (rows.isEmpty()) {
     active = false;
     current = 0;
-    message = "Lookup finished. Review the candidates, then Apply Selected.";
+    message =
+        slot == 2
+            ? "Background lookup finished. Clear matches were saved; "
+              "review any other candidates."
+            : "Lookup finished. Review the candidates, then Apply Selected.";
     emit changed();
     return;
   }
@@ -520,8 +570,8 @@ void CoverLookup::fail(Id id, const QString &error, bool stopQueue) {
     active = false;
     current = 0;
     http.cancel();
-    message = "Lookup paused after a service error. Retry Unmatched later; "
-              "pending albums are saved.";
+    message = "Lookup paused: " + error +
+              " Retry Unmatched later; pending albums are saved.";
     emit changed();
   } else
     QTimer::singleShot(0, this, &CoverLookup::next);
@@ -626,8 +676,15 @@ void CoverLookup::fetch(Id id) {
       c["imageUrl"] = url.toString();
       o["loaded"] = c;
       o.remove("error");
-      save(id, o, "Ready",
-           c["confident"].toBool() && !o["manualChoice"].toBool(), image);
+      bool confident = c["confident"].toBool() && !o["manualChoice"].toBool();
+      if (o["autoApply"].toBool() && confident) {
+        int changed =
+            db.changeCovers({{jsonIds(o["tracks"].toArray()), image, c, true}});
+        save(id, o, changed ? "Applied" : "Skipped");
+        if (changed)
+          emit coversChanged();
+      } else
+        save(id, o, "Ready", confident, image);
       next();
     } catch (const std::exception &e) {
       fail(id, e.what());
@@ -711,6 +768,8 @@ int CoverLookup::applyChecked() {
                     "previous choices.")
                 .arg(count);
   emit changed();
+  if (count)
+    emit coversChanged();
   return count;
 }
 } // namespace gene

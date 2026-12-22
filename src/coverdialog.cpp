@@ -14,11 +14,18 @@ void showCover(QLabel *label, const QByteArray &bytes) {
 }
 } // namespace
 CoverDialog::CoverDialog(Library &d, QVector<Id> selected, QVector<Id> view,
-                         bool bulk, QWidget *p, CoverHttp::Transport transport)
-    : QDialog(p), db(d), service(d, this, std::move(transport), !bulk),
+                         bool bulk, QWidget *p, CoverHttp::Transport transport,
+                         CoverLookup *background)
+    : QDialog(p), db(d),
+      ownedService(background ? nullptr
+                              : std::make_unique<CoverLookup>(
+                                    d, this, std::move(transport), !bulk)),
+      service(background ? *background : *ownedService),
       selectedTracks(std::move(selected)), viewTracks(std::move(view)),
-      bulkMode(bulk) {
-  setWindowTitle(bulk ? "Find Missing Covers" : "Change Album Cover");
+      bulkMode(bulk), backgroundMode(background != nullptr) {
+  setWindowTitle(backgroundMode ? "Background Cover Downloads"
+                 : bulk         ? "Find Missing Covers"
+                                : "Change Album Cover");
   setObjectName("coverDialog");
   resize(960, 720);
   auto *layout = new QVBoxLayout(this);
@@ -28,6 +35,12 @@ CoverDialog::CoverDialog(Library &d, QVector<Id> selected, QVector<Id> view,
       "Search sends album and artist metadata to MusicBrainz and downloads "
       "images from Cover Art Archive / Internet Archive. Audio and file paths "
       "stay local. Chosen covers are saved privately for offline use.");
+  if (backgroundMode)
+    privacy->setText(
+        privacy->text() +
+        " Clear matches are saved automatically to missing covers. "
+        "Uncertain matches need review. Closing this window keeps "
+        "downloads running; Pause stops them.");
   privacy->setWordWrap(true);
   layout->addWidget(privacy);
   auto *controls = new QHBoxLayout;
@@ -41,8 +54,8 @@ CoverDialog::CoverDialog(Library &d, QVector<Id> selected, QVector<Id> view,
   controls->addWidget(prepareButton);
   controls->addStretch();
   layout->addLayout(controls);
-  scope->setVisible(bulk);
-  prepareButton->setVisible(bulk);
+  scope->setVisible(bulk && !backgroundMode);
+  prepareButton->setVisible(bulk && !backgroundMode);
   connect(prepareButton, &QPushButton::clicked, this,
           [this] { guarded([&] { prepare(); }); });
   rows = new QTreeWidget;
@@ -213,7 +226,7 @@ CoverDialog::CoverDialog(Library &d, QVector<Id> selected, QVector<Id> view,
   });
   connect(close, &QPushButton::clicked, this, &QDialog::accept);
   connect(&service, &CoverLookup::changed, this, &CoverDialog::refresh);
-  if (!bulk)
+  if (!bulk && !backgroundMode)
     service.replaceJobs(coverAlbums(db, selectedTracks, false), false);
   refresh();
 }
@@ -370,7 +383,8 @@ void CoverDialog::stageLocal(const QString &file) {
     service.local(currentId(), readLocalCover(file));
 }
 void CoverDialog::done(int result) {
-  service.pause();
+  if (!backgroundMode)
+    service.pause();
   QDialog::done(result);
 }
 } // namespace gene

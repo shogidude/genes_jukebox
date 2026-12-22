@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "coverdialog.h"
 #include "mainwindow.h"
 #include "visualizer.h"
 #include <QtTest>
@@ -11,10 +12,12 @@ class UiTests : public QObject {
 private slots:
   void initTestCase() {
     modalWatch.setInterval(1000);
-    connect(&modalWatch, &QTimer::timeout, this, [] {
+    connect(&modalWatch, &QTimer::timeout, this, [this] {
       auto dialog =
           qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-      if (dialog && !dialog->windowTitle().startsWith("About")) {
+      if (dialog && !dialog->windowTitle().startsWith("About") &&
+          (property("expectedModalText").toString().isEmpty() ||
+           dialog->text() != property("expectedModalText").toString())) {
         QTest::qFail(qPrintable("Unexpected modal error: " + dialog->text()),
                      __FILE__, __LINE__);
         dialog->reject();
@@ -96,6 +99,310 @@ private slots:
         qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
         "/large-text-window.png"));
     large.close();
+  }
+  void clickableBackgroundCover() {
+    QTemporaryDir temporary;
+    QString root = QFileInfo(temporary.path()).canonicalFilePath();
+    Library db(root + "/profile");
+    db.setSetting("normalization", 0);
+    QImage pixels(96, 96, QImage::Format_RGB32);
+    pixels.fill(Qt::blue);
+    QByteArray remote;
+    QBuffer buffer(&remote);
+    QVERIFY(buffer.open(QIODevice::WriteOnly));
+    QVERIFY(pixels.save(&buffer, "PNG"));
+    QVector<Track> tracks;
+    for (int i = 0; i < 3; ++i) {
+      auto path = root + QString("/%1.wav").arg(i);
+      QVERIFY(QFile::copy(
+          qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+              "/quiet.wav",
+          path));
+      Decoder decoder(path);
+      auto t = decoder.metadata();
+      t.title = QString("Song %1").arg(i + 1);
+      t.album = i < 2 ? "Clear Album" : "Ambiguous Album";
+      t.artist = t.albumArtist = "Example Artist";
+      t.year = 2024;
+      t.disc = t.discTotal = 1;
+      t.track = i < 2 ? i + 1 : 1;
+      t.trackTotal = i < 2 ? 2 : 1;
+      if (i == 1)
+        t.artwork =
+            remote; // Existing embedded cover must survive automatic lookup.
+      tracks << t;
+    }
+    auto ids = db.import(tracks);
+    CoverLookup bulk(db), replacement(db, nullptr, {}, 1);
+    bulk.replaceJobs(coverAlbums(db, {ids[0]}, true), true);
+    replacement.replaceJobs(coverAlbums(db, {ids[2]}, false), false);
+    auto bulkJobs = bulk.jobIds(), replacementJobs = replacement.jobIds();
+    auto response = [](QString title, int count, bool ambiguous) {
+      QJsonArray releases;
+      for (int i = 1; i <= (ambiguous ? 2 : 1); ++i)
+        releases << QJsonObject{
+            {"id",
+             QString("00000000-0000-4000-8000-%1").arg(i, 12, 10, QChar('0'))},
+            {"title", title},
+            {"date", "2024-01-01"},
+            {"track-count", count},
+            {"artist-credit",
+             QJsonArray{QJsonObject{{"name", "Example Artist"}}}}};
+      return CoverResponse{
+          200, QJsonDocument(QJsonObject{{"releases", releases},
+                                         {"count", releases.size()}})
+                   .toJson()};
+    };
+    int calls = 0;
+    CoverHttp::Done held;
+    QStringList urls;
+    auto transport = [&](QUrl url, qsizetype, CoverHttp::Done done) {
+      ++calls;
+      urls << url.toString();
+      if (calls == 1)
+        held = done;
+      else if (url.host() == "musicbrainz.org")
+        done(response("Ambiguous Album", 1, true));
+      else
+        done({200, remote});
+    };
+    MainWindow window(db, true, transport);
+    window.show();
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+    auto *cover = window.findChild<QToolButton *>("albumCoverButton");
+    auto *menu = window.findChild<QMenu *>("albumCoverMenu");
+    auto *automatic = window.findChild<QAction *>("autoDownloadCover");
+    auto *activity = window.findChild<QToolButton *>("backgroundCoverActivity");
+    QVERIFY(cover && menu && automatic && activity);
+    auto choose = [&](const char *name) {
+      QTest::mouseClick(cover, Qt::LeftButton);
+      auto *action = menu->findChild<QAction *>(name);
+      QVERIFY(action && action->isEnabled());
+      QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier,
+                        menu->actionGeometry(action).center());
+    };
+    window.trackTable()->selectRow(0);
+    QCOMPARE(cover->property("trackId").toLongLong(), ids[0]);
+    QCOMPARE(calls, 0);
+    window.playSelection();
+    QTRY_VERIFY_WITH_TIMEOUT(window.engine().bufferedFrames() > 4800, 5000);
+    quint64 rendered = 0;
+    double energy = 0;
+    QTimer render;
+    connect(&render, &QTimer::timeout, &window, [&] {
+      std::array<float, 960> pcm;
+      window.engine().render(pcm.data(), 480);
+      rendered += 480;
+      for (float sample : pcm)
+        energy += double(sample) * sample;
+    });
+    render.start(10);
+    choose("autoDownloadCover");
+    QTRY_VERIFY_WITH_TIMEOUT(bool(held), 4000);
+    QVERIFY(!QApplication::activeModalWidget());
+    QVERIFY(window.engine().playing());
+    window.trackTable()->selectRow(2);
+    auto placeholder = cover->icon().pixmap(68, 68).toImage();
+    choose("autoDownloadCover");
+    window.trackTable()->selectRow(0);
+    choose(
+        "autoDownloadCover"); // No duplicate job or canceled in-flight search.
+    QCOMPARE(
+        db.sql("SELECT count(*) FROM cover_jobs WHERE slot=2")[0][0].toInt(),
+        2);
+    QCOMPARE(calls, 1);
+    QTest::mouseClick(activity, Qt::LeftButton);
+    auto *review = window.findChild<CoverDialog *>("backgroundCoverDialog");
+    QVERIFY(review && review->isVisible() && !review->isModal());
+    QVERIFY(!QApplication::activeModalWidget());
+    QPushButton *playback = nullptr;
+    for (auto button : window.findChildren<QPushButton *>())
+      if (button->accessibleName() == "Play or pause")
+        playback = button;
+    QVERIFY(playback);
+    QTest::mouseClick(playback, Qt::LeftButton);
+    QVERIFY(!window.engine().playing());
+    QTest::mouseClick(playback, Qt::LeftButton);
+    QVERIFY(window.engine().playing());
+    review->close(); // Closing review leaves the background request alive.
+    window.trackTable()->selectRow(2);
+    held(response("Clear Album", 2, false));
+    QTRY_VERIFY_WITH_TIMEOUT(db.hasCover(ids[0]), 6000);
+    QCOMPARE(db.coverImage(ids[1]), remote);
+    QVERIFY(!db.coverSource(ids[0]).isEmpty());
+    QCOMPARE(cover->property("trackId").toLongLong(), ids[2]);
+    QCOMPARE(cover->icon().pixmap(68, 68).toImage(), placeholder);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        db.sql("SELECT count(*) FROM cover_jobs WHERE slot=2 AND state='Ready'")
+            [0][0]
+                .toInt(),
+        1, 7000);
+    QVERIFY(!db.hasCover(ids[2]));
+    QVERIFY(rendered > 4800 && energy > 0);
+    QVERIFY(window.engine().playing());
+    QCOMPARE(bulk.jobIds(), bulkJobs);
+    QCOMPARE(replacement.jobIds(), replacementJobs);
+    QTest::mouseClick(activity, Qt::LeftButton);
+    review = window.findChild<CoverDialog *>("backgroundCoverDialog");
+    QVERIFY(review && !review->isModal());
+    auto evidence =
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR);
+    QDir().mkpath(evidence);
+    review->resize(850, 650);
+    QTest::qWait(100);
+    QVERIFY(review->height() <= 650);
+    QVERIFY(review->grab().save(evidence + "/background-cover-review.png"));
+    auto *rows = review->findChild<QTreeWidget *>("coverResults");
+    for (int i = 0; i < rows->topLevelItemCount(); ++i) {
+      auto row = rows->topLevelItem(i);
+      if (row->text(0) == "Ambiguous Album") {
+        rows->setCurrentItem(row);
+        row->setCheckState(0, Qt::Checked);
+      }
+    }
+    QTest::mouseClick(review->findChild<QPushButton *>("applyCovers"),
+                      Qt::LeftButton);
+    QVERIFY(db.hasCover(ids[2]));
+    QVERIFY(cover->icon().pixmap(68, 68).toImage() != placeholder);
+    review->close();
+    window.findChild<QAction *>("Undo")->trigger();
+    QVERIFY(!db.hasCover(ids[2]));
+    QCOMPARE(cover->icon().pixmap(68, 68).toImage(), placeholder);
+    choose("replaceDisplayedCover");
+    auto *replace = window.findChild<CoverDialog *>("coverDialog");
+    QVERIFY(replace && replace->isVisible() && !replace->isModal());
+    QVERIFY(!QApplication::activeModalWidget());
+    replace->close();
+    window.resize(850, 650);
+    QTest::qWait(100);
+    QVERIFY(window.grab().save(evidence + "/clickable-cover-narrow.png"));
+    QVERIFY(window.rect().contains(
+        QRect(activity->mapTo(&window, QPoint()), activity->size())));
+    render.stop();
+    window.close();
+    int completedCalls = calls;
+    MainWindow reopened(db, true, transport);
+    reopened.show();
+    QTest::qWait(150);
+    QCOMPARE(calls, completedCalls);
+    QVERIFY(reopened.findChild<QToolButton *>("backgroundCoverActivity")
+                ->isVisible());
+    reopened.close();
+    Library readonly(db.profilePath(), false, true);
+    MainWindow reader(readonly, true, transport);
+    reader.show();
+    reader.trackTable()->selectRow(2);
+    QTest::mouseClick(reader.findChild<QToolButton *>("albumCoverButton"),
+                      Qt::LeftButton);
+    QVERIFY(!reader.findChild<QAction *>("autoDownloadCover")->isEnabled());
+    QVERIFY(!reader.findChild<QAction *>("replaceDisplayedCover")->isEnabled());
+    reader.findChild<QMenu *>("albumCoverMenu")->hide();
+    reader.close();
+    Library once(root + "/one-time");
+    MainWindow ephemeral(once, true, transport);
+    ephemeral.show();
+    ephemeral.openOnce(tracks[0].path);
+    QTest::qWait(100);
+    QTest::mouseClick(ephemeral.findChild<QToolButton *>("albumCoverButton"),
+                      Qt::LeftButton);
+    QVERIFY(!ephemeral.findChild<QAction *>("autoDownloadCover")->isEnabled());
+    QCOMPARE(once.sql("SELECT count(*) FROM cover_jobs")[0][0].toInt(), 0);
+    QCOMPARE(calls, completedCalls);
+    ephemeral.findChild<QMenu *>("albumCoverMenu")->hide();
+    ephemeral.close();
+    auto fixture = qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+                   "/quiet.wav";
+    for (const auto &t : tracks)
+      QVERIFY(SafeFile::equalFiles(t.path, t.identity, fixture,
+                                   SafeFile::inspect(fixture)));
+    for (const auto &url : urls) {
+      QVERIFY(!url.contains(root));
+      QVERIFY(!url.contains(".wav"));
+    }
+  }
+  void backgroundCoverRestoreCancellation() {
+    QTemporaryDir temp;
+    auto root = QFileInfo(temp.path()).canonicalFilePath();
+    auto backup = root + "/incoming.gene-backup";
+    Track t;
+    t.path = "/fictional/original.flac";
+    t.album = "Original Album";
+    t.artist = t.albumArtist = "Example Artist";
+    Library db(root + "/profile");
+    db.import({t}, false);
+    {
+      Library incoming(root + "/incoming");
+      t.path = "/fictional/restored.flac";
+      t.album = "Restored Album";
+      auto ids = incoming.import({t}, false);
+      CoverLookup queued(incoming, nullptr, {}, 2);
+      queued.replaceJobs(coverAlbums(incoming, ids, true), true);
+      incoming.backup(backup);
+    }
+    int calls = 0;
+    CoverHttp::Done late;
+    MainWindow window(db, true, [&](QUrl, qsizetype, CoverHttp::Done done) {
+      ++calls;
+      late = done;
+    });
+    window.show();
+    window.trackTable()->selectRow(0);
+    QTest::mouseClick(window.findChild<QToolButton *>("albumCoverButton"),
+                      Qt::LeftButton);
+    window.findChild<QMenu *>("albumCoverMenu")->hide();
+    window.findChild<QAction *>("autoDownloadCover")->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(bool(late), 4000);
+    bool oldNative =
+        QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+    auto restoreNative = qScopeGuard([&] {
+      QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, oldNative);
+    });
+    QTimer approve;
+    bool chosen = false, confirmed = false;
+    connect(&approve, &QTimer::timeout, &window, [&] {
+      if (auto picker =
+              qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+        if (!chosen) {
+          chosen = true;
+          picker->setDirectory(root);
+          QTimer::singleShot(250, picker, [picker, backup] {
+            picker->selectFile(backup);
+            auto name = picker->findChild<QLineEdit *>("fileNameEdit");
+            if (name)
+              name->setText(backup);
+            QMetaObject::invokeMethod(picker, "accept", Qt::QueuedConnection);
+          });
+        }
+      } else if (auto confirm = qobject_cast<QMessageBox *>(
+                     QApplication::activeModalWidget())) {
+        if (confirm->text() == property("expectedModalText").toString()) {
+          confirmed = true;
+          QTest::mouseClick(confirm->button(QMessageBox::Yes), Qt::LeftButton);
+        }
+      }
+    });
+    approve.start(20);
+    setProperty(
+        "expectedModalText",
+        "Restore 1 tracks, 0 playlists, and 0 history events? A "
+        "rollback copy will be kept. No music folders will be scanned.");
+    auto restoreExpected =
+        qScopeGuard([&] { setProperty("expectedModalText", QVariant()); });
+    window.findChild<QAction *>("Restore Backup…")->trigger();
+    approve.stop();
+    QVERIFY(chosen && confirmed);
+    QCOMPARE(db.track(db.select()[0]).album, QString("Restored Album"));
+    late({200, "{\"releases\":[],\"count\":0}"});
+    QTest::qWait(100);
+    QCOMPARE(calls, 1);
+    QCOMPARE(
+        db.sql("SELECT state FROM cover_jobs WHERE slot=2")[0][0].toString(),
+        QString("Pending"));
+    QVERIFY(window.findChild<QToolButton *>("backgroundCoverActivity")
+                ->isVisible());
+    window.close();
   }
   void sidebarNavigation() {
     QTemporaryDir temp;

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "boundary.h"
+#include "coverlookup.h"
 #include "dialogs.h"
 #include "trackmodel.h"
 #include <QtWidgets>
 namespace gene {
 class Visualizer;
+class CoverDialog;
 class MainWindow : public QMainWindow {
   Q_OBJECT
 public:
-  explicit MainWindow(Library &, bool testAudio = false);
+  explicit MainWindow(Library &, bool testAudio = false,
+                      CoverHttp::Transport coverTransport = {});
   ~MainWindow();
   void openOnce(const QString &);
   void scanFolder(const QString &);
@@ -41,7 +44,21 @@ private:
   QListWidget *genres, *artists, *albums;
   QLineEdit *year, *folder;
   QWidget *browser;
-  QLabel *now, *clock, *status, *cover, *viewHeading;
+  QLabel *now, *clock, *status, *viewHeading;
+  QToolButton *cover, *coverActivity;
+  QMenu *coverMenu;
+  QAction *automaticCoverAction, *replaceCoverAction, *pauseCoverAction;
+  Id displayedCoverTrack = 0;
+  CoverHttp::Transport coverTransport;
+  std::unique_ptr<CoverLookup> backgroundLookup;
+  QPointer<CoverDialog> bulkCoverDialog, singleCoverDialog,
+      backgroundCoverDialog;
+  void updateCover();
+  void updateCoverActivity();
+  CoverLookup &backgroundCovers();
+  void showCoverDialog(bool bulk, const QVector<Id> &tracks);
+  void showBackgroundCovers();
+  void resetCoverDownloads();
   QSlider *seek, *volume;
   QPushButton *playButton;
   QDockWidget *draftDock;

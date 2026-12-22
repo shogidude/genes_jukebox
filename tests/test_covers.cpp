@@ -453,6 +453,59 @@ private slots:
     QCOMPARE(requests, 1);
     QVERIFY(service.progress().contains("paused"));
   }
+  void automaticQueuePersistence() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath() + "/profile");
+    auto ids =
+        db.import({track("a"), track("a", "Fictional Artist", 2)}, false);
+    int calls = 0;
+    CoverHttp::Done late;
+    Id saved;
+    {
+      CoverLookup service(
+          db, nullptr,
+          [&](QUrl, qsizetype, CoverHttp::Done done) {
+            ++calls;
+            late = done;
+          },
+          2);
+      service.enqueueAutomatic(coverAlbums(db, {ids[0]}, true));
+      QTRY_VERIFY_WITH_TIMEOUT(bool(late), 4000);
+      saved = service.jobIds()[0];
+      service.enqueueAutomatic(coverAlbums(db, {ids[1]}, true));
+      QCOMPARE(service.jobIds(), QVector<Id>{saved});
+      QCOMPARE(calls, 1);
+    }
+    late(metadata(
+        {release()})); // Destroyed controller cannot apply a late result.
+    QVERIFY(!db.hasCover(ids[0]));
+    bool outage = true;
+    CoverLookup reopened(
+        db, nullptr,
+        [&](QUrl url, qsizetype, CoverHttp::Done done) {
+          ++calls;
+          if (outage)
+            done({503, {}, {}, 3600001});
+          else
+            done(url.host() == "musicbrainz.org" ? metadata({release()})
+                                                 : CoverResponse{200, image()});
+        },
+        2);
+    QTest::qWait(100);
+    QCOMPARE(calls, 1);
+    QCOMPARE(reopened.job(saved)["state"].toString(), QString("Pending"));
+    reopened.start();
+    QTRY_VERIFY_WITH_TIMEOUT(!reopened.running(), 4000);
+    QCOMPARE(reopened.job(saved)["state"].toString(), QString("Error"));
+    QVERIFY(reopened.progress().contains("MusicBrainz returned HTTP 503"));
+    outage = false;
+    reopened.retryUnmatched();
+    QTRY_VERIFY_WITH_TIMEOUT(!reopened.running(), 6000);
+    QCOMPARE(reopened.job(saved)["state"].toString(), QString("Applied"));
+    QVERIFY(db.hasCover(ids[0]) && db.hasCover(ids[1]));
+    db.undo();
+    QVERIFY(!db.hasCover(ids[0]) && !db.hasCover(ids[1]));
+  }
   void nativeDialogWorkflow() {
     QTemporaryDir temp;
     Library db(QFileInfo(temp.path()).canonicalFilePath() + "/profile");

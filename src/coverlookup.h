@@ -40,9 +40,10 @@ class CoverLookup : public QObject {
   Q_OBJECT
 public:
   explicit CoverLookup(Library &, QObject *parent = nullptr,
-                       CoverHttp::Transport = {}, bool singleAlbum = false);
+                       CoverHttp::Transport = {}, int queueSlot = 0);
   ~CoverLookup();
   void replaceJobs(const QVector<QJsonObject> &albums, bool missingOnly);
+  void enqueueAutomatic(const QVector<QJsonObject> &albums);
   void start();
   void pause();
   void cancel();
@@ -58,6 +59,7 @@ public:
   QVector<Id> jobIds() const;
 signals:
   void changed(gene::Id changedId = 0);
+  void coversChanged();
 
 private:
   Library &db;
