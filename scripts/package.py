@@ -26,14 +26,14 @@ def main():
         libs.mkdir();resources.mkdir(exist_ok=True)
         executable=app/'Contents/MacOS/genes-jukebox'
         (resources/'qt.conf').write_text('[Paths]\nPlugins = PlugIns\nLibraries = Frameworks\n')
-        for sub,names in {'platforms':['libqcocoa.dylib','libqoffscreen.dylib'],'imageformats':['libqjpeg.dylib','libqgif.dylib','libqico.dylib'],'styles':['libqmacstyle.dylib']}.items():
+        for sub,names in {'platforms':['libqcocoa.dylib','libqoffscreen.dylib'],'imageformats':['libqjpeg.dylib','libqgif.dylib','libqico.dylib'],'styles':['libqmacstyle.dylib'],'tls':['libqsecuretransportbackend.dylib']}.items():
             (plugins/sub).mkdir(parents=True)
             for name in names:
                 src=PREFIX/'plugins'/sub/name
                 if not src.exists():raise RuntimeError('Required Qt plugin missing: '+str(src))
                 shutil.copy2(src,plugins/sub/name)
         helpers=[]
-        for name in ('gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer'):
+        for name in ('gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer','gene-cover-tests','gene-cover-check'):
             target=app/'Contents/MacOS'/name;shutil.copy2(ROOT/'build'/name,target);helpers.append(target)
         pending=[executable,*helpers,*plugins.rglob('*.dylib')];seen=set();inventory=[]
         while pending:
@@ -66,17 +66,17 @@ def main():
         (stage/'bin').mkdir();libs=stage/'lib';libs.mkdir();plugins=stage/'plugins';plugins.mkdir()
         executable=stage/'bin/genes-jukebox';shutil.copy2(ROOT/'build/genes-jukebox',executable)
         inventory=[]
-        for pattern in ('libQt6Core.so*','libQt6Gui.so*','libQt6Widgets.so*','libQt6Concurrent.so*','libQt6DBus.so*','libQt6Test.so*','libQt6XcbQpa.so*','libav*.so*','libswresample.so*','libebur128.so*'):
+        for pattern in ('libQt6Core.so*','libQt6Gui.so*','libQt6Widgets.so*','libQt6Concurrent.so*','libQt6Network.so*','libQt6DBus.so*','libQt6Test.so*','libQt6XcbQpa.so*','libav*.so*','libswresample.so*','libebur128.so*'):
             for src in (PREFIX/'lib').glob(pattern):
                 if not (libs/src.name).exists():shutil.copy2(src.resolve(),libs/src.name);inventory.append({'file':src.name,'source':str(src.relative_to(ROOT))})
-        for sub,names in {'platforms':['libqxcb.so','libqoffscreen.so'],'imageformats':['libqjpeg.so','libqgif.so','libqico.so'],'platforminputcontexts':['libcomposeplatforminputcontextplugin.so','libibusplatforminputcontextplugin.so']}.items():
+        for sub,names in {'platforms':['libqxcb.so','libqoffscreen.so'],'imageformats':['libqjpeg.so','libqgif.so','libqico.so'],'platforminputcontexts':['libcomposeplatforminputcontextplugin.so','libibusplatforminputcontextplugin.so'],'tls':['libqopensslbackend.so']}.items():
             (plugins/sub).mkdir(parents=True,exist_ok=True)
             for name in names:
                 src=PREFIX/'plugins'/sub/name
                 if not src.exists():raise RuntimeError('Required Qt plugin missing: '+str(src))
                 shutil.copy2(src,plugins/sub/name)
         helpers=[]
-        for name in ('gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer'):
+        for name in ('gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer','gene-cover-tests','gene-cover-check'):
             target=stage/'bin'/name;shutil.copy2(ROOT/'build'/name,target);helpers.append(target)
         if not shutil.which('patchelf'):raise RuntimeError('Install the build-only patchelf utility before packaging Linux')
         seen={executable,*helpers,*libs.iterdir(),*plugins.rglob('*.so')}
@@ -89,7 +89,7 @@ def main():
     legal=resources/'licenses';legal.mkdir(exist_ok=True)
     for name in ('LICENSE','THIRD_PARTY_NOTICES.md','README.md'):
         if (ROOT/name).exists():shutil.copy2(ROOT/name,resources/name)
-    for name in ('help.md','spotify-review.md','relinking.md','verification.md'):
+    for name in ('help.md','spotify-review.md','relinking.md','verification.md','cover-art.md'):
         if (ROOT/'docs'/name).exists():
             shutil.copy2(ROOT/'docs'/name,resources/name)
             (resources/'docs').mkdir(exist_ok=True)

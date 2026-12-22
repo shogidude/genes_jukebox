@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mainwindow.h"
+#include "coverdialog.h"
 #include "rules.h"
 #include "visualizer.h"
 #include <QtConcurrent>
@@ -464,11 +465,8 @@ void MainWindow::buildUi() {
                                   .arg(ids.size())
                                   .arg(timeText(duration)));
             if (ids.size() == 1) {
-              auto rows = db.sql("SELECT image FROM artwork WHERE track_id=?",
-                                 {ids[0]});
               QPixmap image;
-              if (!rows.isEmpty())
-                image.loadFromData(rows[0][0].toByteArray());
+              image.loadFromData(db.coverImage(ids[0]));
               if (image.isNull())
                 image.load(":/placeholder.png");
               cover->setPixmap(image.scaled(72, 72, Qt::KeepAspectRatio,
@@ -757,6 +755,16 @@ void MainWindow::menus() {
   });
   action(e, "Preferences…", "Ctrl+,", [&] { preferences(); });
   auto *l = menuBar()->addMenu("Library");
+  auto covers = [this](bool bulk) {
+    if (!bulk && selected().isEmpty())
+      throw Error("Select a song from the album first.");
+    CoverDialog dialog(db, selected(), model->ids, bulk, this);
+    connect(&dialog, &CoverDialog::coversChanged, this, [this] { refresh(); });
+    dialog.exec();
+  };
+  action(l, "Find Missing Covers…", "", [covers] { covers(true); });
+  action(l, "Change Album Cover…", "", [covers] { covers(false); });
+
   action(l, "Manage Playlists…", "Ctrl+Shift+M", [&] {
     Dialogs::managePlaylists(
         this, db,
@@ -1010,7 +1018,8 @@ void MainWindow::menus() {
             for (auto key :
                  {"Play Selected", "Play Next", "Play Last",
                   "New Playlist from Selection", "Add to Playlist…",
-                  "Track Details…", "Show Containing Playlists…",
+                  "Track Details…", "Change Album Cover…",
+                  "Find Missing Covers…", "Show Containing Playlists…",
                   "Toggle Favorite", "Locate File…", "Remove from Playlist"})
               m.addAction(actions[key]);
             m.exec(table->viewport()->mapToGlobal(point));
@@ -1116,21 +1125,31 @@ void MainWindow::refreshBrowseGroups() {
   splitAlbumsByArtist->setVisible(view == "Albums");
   if (!visible)
     return;
+  const bool combinedAlbums =
+      view == "Albums" && !splitAlbumsByArtist->isChecked();
+  const int countColumn = combinedAlbums ? 2 : 1;
+  browseGroups->setColumnCount(combinedAlbums ? 3 : 2);
+  browseGroups->setMinimumWidth(combinedAlbums ? 300 : 200);
+  browseGroups->setMaximumWidth(combinedAlbums ? 600 : 360);
   QString noun =
       view == "Artists" ? "Artist"
       : view == "Albums"
           ? (splitAlbumsByArtist->isChecked() ? "Album / artist" : "Album")
       : view == "Folders" ? "Indexed folder"
                           : "Collection";
-  browseGroups->setHeaderLabels({noun, "Tracks"});
+  browseGroups->setHeaderLabels(combinedAlbums
+                                    ? QStringList{noun, "Artists", "Tracks"}
+                                    : QStringList{noun, "Tracks"});
   browseGroups->header()->setStretchLastSection(false);
   browseGroups->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-  browseGroups->header()->setSectionResizeMode(1,
+  if (combinedAlbums)
+    browseGroups->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+  browseGroups->header()->setSectionResizeMode(countColumn,
                                                QHeaderView::ResizeToContents);
   auto all = new QTreeWidgetItem(browseGroups, {"All " + view.toLower()});
   auto add = [&](const QString &key, const QString &title, int count) {
-    auto item =
-        new QTreeWidgetItem(browseGroups, {title, QString::number(count)});
+    auto item = new QTreeWidgetItem(browseGroups, {title});
+    item->setText(countColumn, QString::number(count));
     item->setData(0, Qt::UserRole, key);
     item->setToolTip(0, title);
     return item;
@@ -1144,7 +1163,24 @@ void MainWindow::refreshBrowseGroups() {
       add(row[0].toString(),
           row[1].toString().isEmpty() ? "Unknown artist" : row[1].toString(),
           row[2].toInt());
-  } else if (view == "Albums" && !splitAlbumsByArtist->isChecked()) {
+  } else if (combinedAlbums) {
+    // Aggregate all displayed album groups at once, rather than querying each
+    // row or conflating track artists with a compilation's album artist.
+    QHash<QString, QStringList> albumArtists;
+    const auto credits = db.sql(
+        "WITH credits AS (SELECT " + albumBrowseGroup +
+        " AS album_key,coalesce(nullif(trim(json_extract(data,'$.artist')),''),"
+        "nullif(trim(json_extract(data,'$.albumArtist')),''),'') AS credit "
+        "FROM tracks WHERE removed=0) "
+        "SELECT album_key,min(credit),count(*) FROM credits "
+        "GROUP BY album_key,gene_fold(credit) "
+        "ORDER BY album_key,count(*) DESC,"
+        "gene_fold(coalesce(nullif(min(credit),''),'Unknown "
+        "artist')),min(credit)");
+    for (const auto &credit : credits)
+      albumArtists[credit[0].toString()]
+          << (credit[1].toString().isEmpty() ? "Unknown artist"
+                                             : credit[1].toString());
     const auto rows = db.sql(
         "SELECT " + albumBrowseGroup +
         ",min(json_extract(data,'$.album')),"
@@ -1158,6 +1194,9 @@ void MainWindow::refreshBrowseGroups() {
       if (!row[2].toString().isEmpty())
         label += " · " + row[2].toString();
       auto item = add(row[0].toString(), label, row[3].toInt());
+      const auto names = albumArtists.value(row[0].toString()).join(", ");
+      item->setText(1, names);
+      item->setToolTip(1, names);
       QStringList releases;
       for (const auto &key :
            QJsonDocument::fromJson(row[4].toString().toUtf8()).array())

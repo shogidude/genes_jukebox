@@ -39,10 +39,8 @@ QVariant TrackModel::data(const QModelIndex &i, int role) const {
   if (role == Qt::ForegroundRole && t.removed)
     return QColor(150, 100, 100);
   if (role == Qt::DecorationRole && i.column() == 0 && artView) {
-    auto rows = db.sql("SELECT image FROM artwork WHERE track_id=?", {t.id});
     QPixmap p;
-    if (!rows.isEmpty())
-      p.loadFromData(rows[0][0].toByteArray());
+    p.loadFromData(db.coverImage(t.id));
     return p;
   }
   if (role != Qt::DisplayRole)

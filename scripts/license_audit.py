@@ -8,7 +8,7 @@ ALLOWED_QT_LICENSES={
  'IJG AND BSD-3-Clause','Libpng AND libpng-2.0','LicenseRef-ICC-License',
  'LicenseRef-SHA1-Public-Domain','LicenseRef-BSD-3-Clause-with-PCRE2-Binary-Like-Packages-Exception',
  'Unicode-3.0','Unicode-DFS-2016','MIT AND LicenseRef-gnulib','FTL','HPND','LicenseRef-Adobe-2006',
- 'LicenseRef-Freetype-BDF','LicenseRef-Freetype-PCF','LicenseRef-Freetype-Zlib','FSFAP','0BSD'
+ 'LicenseRef-Freetype-BDF','LicenseRef-Freetype-PCF','LicenseRef-Freetype-Zlib','FSFAP','0BSD','MPL-2.0'
 }
 def audit(root,resources,binaries):
     qt=root/'.deps/src/qtbase-everywhere-src-6.12.1'
@@ -16,7 +16,7 @@ def audit(root,resources,binaries):
     if not sbom.exists():raise RuntimeError('Missing Qt build SBOM')
     shutil.copy2(sbom,resources/'qt-build.spdx')
     names=set(re.findall(r'PackageName: (.+)',sbom.read_text()))
-    attribution_ids={name.split('_Attribution_',1)[1] for name in names if '_Attribution_' in name and name.split('_Attribution_',1)[0] in {'Core','Gui','Widgets','DBus','Test','QCocoaIntegrationPlugin','QXcbIntegrationPlugin','XcbQpa','QComposePlatformInputContextPlugin','QIbusPlatformInputContextPlugin','BundledPcre2','BundledFreetype'}}
+    attribution_ids={name.split('_Attribution_',1)[1] for name in names if '_Attribution_' in name and name.split('_Attribution_',1)[0] in {'Core','Network','QTlsBackendSecureTransportPlugin','QTlsBackendOpenSSLPlugin','Gui','Widgets','DBus','Test','QCocoaIntegrationPlugin','QXcbIntegrationPlugin','XcbQpa','QComposePlatformInputContextPlugin','QIbusPlatformInputContextPlugin','BundledPcre2','BundledFreetype'}}
     attribution_ids.update({'pcre2','pcre2-sljit','zlib','libpng','libjpeg','harfbuzz-ng','freetype','doubleconversion'})
     retained=resources/'licenses/qt-attributions';retained.mkdir(parents=True,exist_ok=True)
     inventory=[]
@@ -46,8 +46,8 @@ def audit(root,resources,binaries):
     checked=[]
     for binary in binaries:
         name=binary.name
-        allowed=re.fullmatch(r'lib(?:Qt6(?:Core|Gui|Widgets|Concurrent|DBus|Test|XcbQpa)|avcodec|avformat|avutil|swresample|ebur128)(?:[.0-9a-z_-]+)',name)
-        allowed=allowed or name in {'genes-jukebox','gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer'} or re.fullmatch(r'libq(?:cocoa|offscreen|xcb|jpeg|gif|ico|macstyle)\.(?:dylib|so)',name)
+        allowed=re.fullmatch(r'lib(?:Qt6(?:Core|Network|Gui|Widgets|Concurrent|DBus|Test|XcbQpa)|avcodec|avformat|avutil|swresample|ebur128)(?:[.0-9a-z_-]+)',name)
+        allowed=allowed or name in {'genes-jukebox','gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer','gene-cover-tests','gene-cover-check'} or re.fullmatch(r'libq(?:cocoa|offscreen|xcb|jpeg|gif|ico|macstyle|securetransportbackend|opensslbackend)\.(?:dylib|so)',name)
         allowed=allowed or name in {'libcomposeplatforminputcontextplugin.so','libibusplatforminputcontextplugin.so'}
         if not allowed:raise RuntimeError('Unreviewed bundled binary: '+name)
         checked.append({'file':str(binary.relative_to(resources.parent.parent) if 'Contents' in binary.parts else binary.name),'sha256':hashlib.sha256(binary.read_bytes()).hexdigest() if name!='genes-jukebox' else 'See final archive checksum and packaged verification report'})

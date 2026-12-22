@@ -9,3 +9,5 @@ Build modified dependencies into `.deps/prefix`, then run `./scripts/build.sh` a
 On Linux, the relocatable personal bundle uses `lib/` and `plugins/`, with a launcher setting its own library path. Replace ABI-compatible shared objects there or rebuild with the supplied recipe. System libraries declared in `SYSTEM_DEPENDENCIES.txt` are supplied by the operating system.
 
 The complete Apache-2.0 license for original sources and full third-party license texts accompany the build. A public redistribution needs a fresh inventory, corresponding-source delivery, notices review, and a decision on codec/patent obligations. The personal package is not a clearance statement.
+
+Cover lookup additionally requires the bundled Qt Network library and TLS plugin. Replace them with ABI-compatible Qt 6 builds alongside the other Qt modules. macOS uses system Secure Transport; Ubuntu uses system OpenSSL 3 (`libssl3t64`) and `ca-certificates`, with no bundled private certificate store. The Public Suffix List and lookup code are retained unmodified in the corresponding Qt sources with MPL-2.0/BSD notices. FFmpeg remains network-disabled.

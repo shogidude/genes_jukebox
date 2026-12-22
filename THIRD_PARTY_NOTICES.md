@@ -6,7 +6,7 @@ Runtime sources are pinned by URL and SHA-256 in `third_party/dependencies.lock.
 
 | Component | Version | Use | License |
 |---|---|---|---|
-| Qt Base (Core, Gui, Widgets, Concurrent, DBus; Cocoa/offscreen and image plugins) | 6.12.1 | Dynamically linked native UI | LGPL-3.0 option; bundled third-party notices apply |
+| Qt Base (Core, Gui, Widgets, Concurrent, Network, DBus; platform, image and TLS plugins) | 6.12.1 | Dynamically linked native UI | LGPL-3.0 option; bundled third-party notices apply |
 | FFmpeg avformat, avcodec, avutil, swresample | 9.1 | Dynamically linked decoder/resampler | LGPL-2.1-or-later eligible build; GPL and nonfree disabled |
 | miniaudio | 0.11.26 | Native device output only; built into application | MIT option, full license retained |
 | libebur128 | 1.2.6 | Dynamically linked loudness measurement | MIT |
@@ -19,3 +19,7 @@ Fixtures are original generated waveforms, fictional tags, and procedural artwor
 FFmpeg is built with networking, protocols, programs, devices, GPL, and nonfree disabled. Actual configuration and binary links are checked in verification. Container and codec patent obligations may vary by jurisdiction and use; public binary redistribution is withheld until reviewed. See `docs/relinking.md` for replacement instructions. There is no prohibition on modification or reverse engineering for debugging modifications to LGPL components.
 
 Primary licensing references reviewed on 2026-12-22: [Qt Licensing](https://doc.qt.io/qt-6/licensing.html), [FFmpeg legal guidance](https://www.ffmpeg.org/legal.html), and the license texts retained in each exact source archive. Those references do not establish legal clearance for redistribution.
+
+Album-cover lookup uses Qt Network only after an explicit user action. macOS uses the system Secure Transport framework; Linux uses Qt's OpenSSL TLS plugin linked to the Ubuntu `libssl3t64` runtime (OpenSSL 3, Apache-2.0), declared as a system dependency rather than repackaged. Certificate verification remains enabled. Qt Network includes the Public Suffix List (MPL-2.0) and its libpsl lookup code (BSD-3-Clause); both license texts and the unmodified corresponding Qt sources accompany the package. No credentials or service libraries are needed.
+
+MusicBrainz metadata and Cover Art Archive / Internet Archive images are optional remote content, not bundled music or artwork. Cover images retain their owners' rights; public access is not a public-domain dedication. The app records the chosen release/source in the private profile. No downloaded cover is distributed with these packages.

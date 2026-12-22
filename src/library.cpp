@@ -3,6 +3,9 @@
 #include "rules.h"
 #include "safe_file.h"
 #include <cmath>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 namespace gene {
 static QByteArray json(const QJsonObject &o) {
   return QJsonDocument(o).toJson(QJsonDocument::Compact);
@@ -14,10 +17,14 @@ static void copyDatabase(sqlite3 *from, sqlite3 *to) {
   auto b = sqlite3_backup_init(to, "main", from, "main");
   if (!b)
     throw Error(QString::fromUtf8(sqlite3_errmsg(to)));
-  int r = sqlite3_backup_step(b, -1);
+  int r;
+  do {
+    r = sqlite3_backup_step(b, 256);
+  } while (r == SQLITE_OK);
   int f = sqlite3_backup_finish(b);
   if (r != SQLITE_DONE || f != SQLITE_OK)
-    throw Error("SQLite backup failed; original database retained.");
+    throw Error(QString("SQLite backup failed: %1. Original database retained.")
+                    .arg(QString::fromUtf8(sqlite3_errmsg(to))));
 }
 Library::Library(const QString &p, bool create, bool ro)
     : profile(QDir::cleanPath(p)), readonly(ro) {
@@ -57,6 +64,10 @@ Library::Library(const QString &p, bool create, bool ro)
     db = nullptr;
     throw Error(error);
   }
+  auto closeOnFailure = qScopeGuard([&] {
+    sqlite3_close(db);
+    db = nullptr;
+  });
   sqlite3_busy_timeout(db, 3000);
   sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
   sqlite3_limit(db, SQLITE_LIMIT_EXPR_DEPTH, 100);
@@ -75,8 +86,12 @@ Library::Library(const QString &p, bool create, bool ro)
     sql("PRAGMA journal_mode=WAL");
     sql("PRAGMA synchronous=FULL");
     migrate();
-  } else if (sql("PRAGMA user_version").value(0).value(0).toInt() != 1)
+    sql("DELETE FROM cover_images WHERE key NOT IN (SELECT image_key FROM "
+        "cover_overrides)");
+  } else if (sql("PRAGMA user_version").value(0).value(0).toInt() < 1 ||
+             sql("PRAGMA user_version").value(0).value(0).toInt() > 2)
     throw Error("Read-only profile has an unsupported schema.");
+  closeOnFailure.dismiss();
 }
 Library::~Library() {
   if (db)
@@ -154,51 +169,145 @@ void Library::transaction(const std::function<void()> &f) {
 }
 void Library::migrate() {
   int v = sql("PRAGMA user_version")[0][0].toInt();
-  if (v > 1)
+  if (v > 2)
     throw Error("This profile was created by a newer application.");
-  if (v == 1)
+  if (v == 2)
     return;
   if (sql("SELECT name FROM sqlite_master WHERE type='table'").size())
     backup(profile + "/pre-migration-" +
            QString::number(QDateTime::currentMSecsSinceEpoch()) +
            ".gene-backup");
   transaction([&] {
-    sql("CREATE TABLE tracks(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT "
-        "NULL,data TEXT NOT NULL CHECK(json_valid(data)),removed INTEGER "
-        "GENERATED ALWAYS AS(coalesce(json_extract(data,'$.removed'),0)) "
-        "STORED,duration REAL GENERATED ALWAYS "
-        "AS(json_extract(data,'$.duration')) STORED,release_key TEXT GENERATED "
-        "ALWAYS AS(json_extract(data,'$.releaseKey')) STORED)");
-    sql("CREATE INDEX track_release ON tracks(release_key,removed)");
-    sql("CREATE VIRTUAL TABLE track_fts USING "
-        "fts5(title,artist,albumArtist,album,genre,edition,format,codec,path,"
-        "tags,notes,credits,releaseKey,year,tokenize='unicode61 "
-        "remove_diacritics 2',prefix='2 3 4')");
-    sql("CREATE TABLE playlists(id INTEGER PRIMARY KEY,name TEXT NOT "
-        "NULL,smart INTEGER NOT NULL,locked INTEGER NOT NULL DEFAULT 0,rules "
-        "TEXT NOT NULL,edited INTEGER NOT NULL)");
-    sql("CREATE TABLE occurrences(id INTEGER PRIMARY KEY,playlist_id INTEGER "
-        "NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,track_id INTEGER "
-        "NOT NULL REFERENCES tracks(id),position INTEGER NOT "
-        "NULL,UNIQUE(playlist_id,position))");
-    sql("CREATE INDEX occurrences_track ON occurrences(track_id)");
-    sql("CREATE TABLE versions(id INTEGER PRIMARY KEY,playlist_id INTEGER NOT "
-        "NULL,created INTEGER NOT NULL,data TEXT NOT NULL)");
-    sql("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)");
-    sql("CREATE TABLE sessions(name TEXT PRIMARY KEY,data TEXT NOT NULL)");
-    sql("CREATE TABLE history(visit TEXT PRIMARY KEY,track_id INTEGER NOT NULL "
-        "REFERENCES tracks(id),time INTEGER NOT NULL,listened REAL NOT "
-        "NULL,position REAL NOT NULL,played INTEGER NOT NULL,skipped INTEGER "
-        "NOT NULL)");
-    sql("CREATE INDEX history_date ON history(time)");
-    sql("CREATE TABLE collections(name TEXT PRIMARY KEY,releases TEXT NOT "
-        "NULL)");
-    sql("CREATE TABLE dismissed_duplicates(a INTEGER NOT NULL,b INTEGER NOT "
-        "NULL,PRIMARY KEY(a,b))");
-    sql("CREATE TABLE artwork(track_id INTEGER PRIMARY KEY REFERENCES "
-        "tracks(id),image BLOB NOT NULL)");
-    sql("PRAGMA user_version=1");
+    if (v == 0) {
+      sql("CREATE TABLE tracks(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT "
+          "NULL,data TEXT NOT NULL CHECK(json_valid(data)),removed INTEGER "
+          "GENERATED ALWAYS AS(coalesce(json_extract(data,'$.removed'),0)) "
+          "STORED,duration REAL GENERATED ALWAYS "
+          "AS(json_extract(data,'$.duration')) STORED,release_key TEXT "
+          "GENERATED "
+          "ALWAYS AS(json_extract(data,'$.releaseKey')) STORED)");
+      sql("CREATE INDEX track_release ON tracks(release_key,removed)");
+      sql("CREATE VIRTUAL TABLE track_fts USING "
+          "fts5(title,artist,albumArtist,album,genre,edition,format,codec,path,"
+          "tags,notes,credits,releaseKey,year,tokenize='unicode61 "
+          "remove_diacritics 2',prefix='2 3 4')");
+      sql("CREATE TABLE playlists(id INTEGER PRIMARY KEY,name TEXT NOT "
+          "NULL,smart INTEGER NOT NULL,locked INTEGER NOT NULL DEFAULT 0,rules "
+          "TEXT NOT NULL,edited INTEGER NOT NULL)");
+      sql("CREATE TABLE occurrences(id INTEGER PRIMARY KEY,playlist_id INTEGER "
+          "NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,track_id "
+          "INTEGER "
+          "NOT NULL REFERENCES tracks(id),position INTEGER NOT "
+          "NULL,UNIQUE(playlist_id,position))");
+      sql("CREATE INDEX occurrences_track ON occurrences(track_id)");
+      sql("CREATE TABLE versions(id INTEGER PRIMARY KEY,playlist_id INTEGER "
+          "NOT "
+          "NULL,created INTEGER NOT NULL,data TEXT NOT NULL)");
+      sql("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)");
+      sql("CREATE TABLE sessions(name TEXT PRIMARY KEY,data TEXT NOT NULL)");
+      sql("CREATE TABLE history(visit TEXT PRIMARY KEY,track_id INTEGER NOT "
+          "NULL "
+          "REFERENCES tracks(id),time INTEGER NOT NULL,listened REAL NOT "
+          "NULL,position REAL NOT NULL,played INTEGER NOT NULL,skipped INTEGER "
+          "NOT NULL)");
+      sql("CREATE INDEX history_date ON history(time)");
+      sql("CREATE TABLE collections(name TEXT PRIMARY KEY,releases TEXT NOT "
+          "NULL)");
+      sql("CREATE TABLE dismissed_duplicates(a INTEGER NOT NULL,b INTEGER NOT "
+          "NULL,PRIMARY KEY(a,b))");
+      sql("CREATE TABLE artwork(track_id INTEGER PRIMARY KEY REFERENCES "
+          "tracks(id),image BLOB NOT NULL)");
+    }
+    sql("CREATE TABLE cover_images(key TEXT PRIMARY KEY,image BLOB NOT NULL)");
+    sql("CREATE TABLE cover_overrides(track_id INTEGER PRIMARY KEY REFERENCES "
+        "tracks(id),image_key TEXT NOT NULL REFERENCES "
+        "cover_images(key),source TEXT NOT NULL)");
+    sql("CREATE TABLE cover_jobs(id INTEGER PRIMARY KEY,data TEXT NOT NULL,"
+        "state TEXT NOT NULL DEFAULT 'Pending',checked INTEGER NOT NULL "
+        "DEFAULT 0,"
+        "image BLOB,slot INTEGER NOT NULL DEFAULT 0)");
+    sql("CREATE INDEX cover_jobs_pending ON cover_jobs(slot,state,id)");
+    sql("PRAGMA user_version=2");
   });
+}
+QByteArray Library::coverImage(Id id) const {
+  if (!readonly || sql("PRAGMA user_version")[0][0].toInt() >= 2) {
+    auto rows = sql("SELECT i.image FROM cover_overrides o JOIN cover_images i "
+                    "ON i.key=o.image_key WHERE o.track_id=?",
+                    {id});
+    if (!rows.isEmpty())
+      return rows[0][0].toByteArray();
+  }
+  return sql("SELECT image FROM artwork WHERE track_id=?", {id})
+      .value(0)
+      .value(0)
+      .toByteArray();
+}
+QJsonObject Library::coverSource(Id id) const {
+  if (readonly && sql("PRAGMA user_version")[0][0].toInt() == 1)
+    return {};
+  auto rows = sql("SELECT source FROM cover_overrides WHERE track_id=?", {id});
+  return rows.isEmpty()
+             ? QJsonObject{}
+             : QJsonDocument::fromJson(rows[0][0].toByteArray()).object();
+}
+bool Library::hasCover(Id id) const {
+  if (readonly && sql("PRAGMA user_version")[0][0].toInt() == 1)
+    return !sql("SELECT 1 FROM artwork WHERE track_id=?", {id}).isEmpty();
+  return !sql("SELECT 1 FROM cover_overrides WHERE track_id=? UNION ALL "
+              "SELECT 1 FROM artwork WHERE track_id=? LIMIT 1",
+              {id, id})
+              .isEmpty();
+}
+int Library::changeCovers(const QVector<CoverChange> &changes) {
+  struct Previous {
+    Id id;
+    QVariantList row;
+  };
+  QVector<Previous> previous;
+  QSet<Id> seen;
+  transaction([&] {
+    for (const auto &change : changes) {
+      if (change.image.size() > 8 * 1024 * 1024)
+        throw Error("Cover image is too large.");
+      QString key;
+      if (!change.image.isEmpty()) {
+        key = QString::fromLatin1(
+            QCryptographicHash::hash(change.image, QCryptographicHash::Sha256)
+                .toHex());
+        sql("INSERT OR IGNORE INTO cover_images VALUES(?,?)",
+            {key, change.image});
+      }
+      for (Id id : change.tracks) {
+        if (seen.contains(id) || track(id).removed ||
+            (change.onlyMissing && hasCover(id)))
+          continue;
+        seen.insert(id);
+        auto old =
+            sql("SELECT image_key,source FROM cover_overrides WHERE track_id=?",
+                {id});
+        if (key.isEmpty() && old.isEmpty())
+          continue;
+        previous << Previous{id, old.value(0)};
+        sql("DELETE FROM cover_overrides WHERE track_id=?", {id});
+        if (!key.isEmpty())
+          sql("INSERT INTO cover_overrides VALUES(?,?,?)",
+              {id, key,
+               QString::fromUtf8(QJsonDocument(change.source)
+                                     .toJson(QJsonDocument::Compact))});
+      }
+    }
+  });
+  if (!previous.isEmpty())
+    pushUndo("Change album covers", [this, previous] {
+      for (const auto &old : previous) {
+        sql("DELETE FROM cover_overrides WHERE track_id=?", {old.id});
+        if (!old.row.isEmpty())
+          sql("INSERT INTO cover_overrides VALUES(?,?,?)",
+              {old.id, old.row[0], old.row[1]});
+      }
+    });
+  return previous.size();
 }
 Track Library::track(Id id) const {
   auto rows = sql("SELECT data FROM tracks WHERE id=?", {id});
@@ -652,46 +761,92 @@ void Library::checkpoint() {
 }
 namespace {
 using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
-Database memoryDatabase() {
-  sqlite3 *handle = nullptr;
-  if (sqlite3_open(":memory:", &handle) != SQLITE_OK) {
-    if (handle)
-      sqlite3_close(handle);
-    throw Error("Cannot allocate backup database.");
+// Both directions use private, disk-backed snapshots. Serializing an entire
+// artwork-heavy library needs two database-sized allocations and fails above
+// SQLite's single-allocation limit (just under 2 GiB).
+class DiskSnapshot {
+public:
+  explicit DiskSnapshot(const QString &parent)
+      : directory(snapshotTemplate(parent)), database(nullptr, sqlite3_close) {
+    if (!directory.isValid())
+      throw Error("Cannot create temporary backup storage. Check free disk "
+                  "space and folder permissions.");
+    SafeFile verify(directory.path(), {}, true);
   }
-  sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
-  sqlite3_db_config(handle, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
-  sqlite3_db_config(handle, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
-  return Database(handle, sqlite3_close);
+  QString file() const { return directory.path() + "/snapshot.sqlite"; }
+  void open(bool readonly = false) {
+    sqlite3 *handle = nullptr;
+    int flags = readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
+    int result = sqlite3_open_v2(QFile::encodeName(file()).constData(), &handle,
+                                flags | SQLITE_OPEN_FULLMUTEX |
+                                    SQLITE_OPEN_NOFOLLOW, nullptr);
+    database.reset(handle);
+    if (result != SQLITE_OK)
+      throw Error(QString("Cannot open backup storage: %1")
+                      .arg(QString::fromUtf8(sqlite3_errmsg(handle))));
+    sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
+    sqlite3_limit(handle, SQLITE_LIMIT_EXPR_DEPTH, 100);
+    sqlite3_db_config(handle, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    sqlite3_db_config(handle, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+    configure("PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
+    if (!readonly)
+      configure("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+  }
+  void configure(const char *sql) {
+    if (sqlite3_exec(database.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+      throw Error(QString("Cannot prepare backup storage: %1")
+                      .arg(QString::fromUtf8(sqlite3_errmsg(database.get()))));
+  }
+  // Declared in this order so SQLite closes before temporary files are removed.
+  QTemporaryDir directory;
+  Database database;
+
+private:
+  static QString snapshotTemplate(const QString &parent) {
+    SafeFile verify(parent, {}, true);
+    return parent + "/.gene-snapshot-XXXXXX";
+  }
+};
+void createSnapshotFile(QFile &out) {
+  if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+      !out.setPermissions(QFile::ReadOwner | QFile::WriteOwner))
+    throw Error("Cannot create private backup storage.");
 }
-Database readSnapshot(const QString &file) {
+std::unique_ptr<DiskSnapshot> readSnapshot(const QString &file) {
   SafeFile safe(file);
   auto identity = safe.identity();
-  if (identity.size < 100 || identity.size > 512 * 1024 * 1024)
-    throw Error("Backup is empty or exceeds the 512 MB safety limit.");
-  auto memory = static_cast<unsigned char *>(sqlite3_malloc64(identity.size));
-  if (!memory)
-    throw Error("Not enough memory to verify backup.");
-  std::unique_ptr<unsigned char, decltype(&sqlite3_free)> bytes(memory,
-                                                                sqlite3_free);
+  if (identity.size < 100)
+    throw Error("Backup is empty or incomplete.");
+  auto snapshot = std::make_unique<DiskSnapshot>(
+      QFileInfo(QDir::tempPath()).canonicalFilePath());
+  QFile out(snapshot->file());
+  createSnapshotFile(out);
+  QByteArray buffer(65536, 0);
   quint64 offset = 0;
   while (offset < identity.size) {
-    auto n = safe.read(reinterpret_cast<char *>(memory + offset),
-                       std::min<quint64>(65536, identity.size - offset));
+    auto n = safe.read(buffer.data(),
+                      std::min<quint64>(buffer.size(), identity.size - offset));
     if (n <= 0)
       throw Error("Cannot read the complete backup.");
+    if (out.write(buffer.constData(), n) != n)
+      throw Error("Cannot copy backup for verification. Check free disk space.");
     offset += n;
   }
   if (safe.identity() != identity)
     throw Error("Backup changed while being verified.");
-  auto database = memoryDatabase();
-  if (sqlite3_deserialize(database.get(), "main", memory, identity.size,
-                          identity.size,
-                          SQLITE_DESERIALIZE_FREEONCLOSE |
-                              SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
-    throw Error("Invalid backup.");
-  bytes.release();
-  return database;
+  if (!out.flush())
+    throw Error("Cannot finish backup verification copy. Check free disk space.");
+  out.close();
+  // Require a standalone rollback-format database before SQLite opens it, so
+  // untrusted backups can never cause adjacent WAL/journal files to be read.
+  SafeFile staged(snapshot->file());
+  QByteArray header(100, 0);
+  if (staged.read(header.data(), header.size()) != header.size() ||
+      header.left(16) != QByteArray("SQLite format 3\0", 16) ||
+      header[18] != 1 || header[19] != 1)
+    throw Error("Invalid standalone backup.");
+  snapshot->open(true);
+  return snapshot;
 }
 QJsonObject validateSnapshot(sqlite3 *other) {
   auto scalar = [&](const char *q) {
@@ -706,10 +861,19 @@ QJsonObject validateSnapshot(sqlite3 *other) {
         reinterpret_cast<const char *>(sqlite3_column_text(statement, 0)));
   };
   if (scalar("PRAGMA quick_check") != "ok" ||
-      scalar("PRAGMA user_version") != "1")
+      (scalar("PRAGMA user_version") != "1" &&
+       scalar("PRAGMA user_version") != "2"))
     throw Error("Corrupt or unsupported backup; current profile unchanged.");
   if (scalar("SELECT count(*) FROM pragma_foreign_key_check") != "0")
     throw Error("Backup contains broken references.");
+  if (scalar("PRAGMA user_version") == "2") {
+    if (scalar("SELECT count(*) FROM cover_jobs WHERE NOT json_valid(data)") !=
+            "0" ||
+        scalar("SELECT count(*) FROM cover_overrides WHERE NOT "
+               "json_valid(source)") != "0")
+      throw Error("Invalid cover metadata in backup.");
+    scalar("SELECT count(*) FROM cover_images");
+  }
   // All restored tables must be actual tables, never externally supplied views
   // or triggers.
   if (scalar("SELECT count(*) FROM sqlite_master WHERE type IN "
@@ -726,31 +890,46 @@ void Library::backup(const QString &destination) const {
   for (auto root : setting("musicRoots").toArray())
     if (destination.startsWith(root.toString() + "/"))
       throw Error("Choose a backup destination outside music folders.");
-  auto snapshot = memoryDatabase();
-  copyDatabase(db, snapshot.get());
-  sqlite3_int64 size = 0;
-  auto bytes = sqlite3_serialize(snapshot.get(), "main", &size, 0);
-  if (!bytes)
-    throw Error("Cannot serialize backup.");
-  std::unique_ptr<unsigned char, decltype(&sqlite3_free)> guard(bytes,
-                                                                sqlite3_free);
-  // A standalone snapshot must not refer to a WAL sidecar.
-  bytes[18] = bytes[19] = 1;
-  writeNewFile(destination, QByteArray::fromRawData(
-                                reinterpret_cast<const char *>(bytes), size));
+  SafeFile parent(QFileInfo(destination).absolutePath(), {}, true);
+  auto name = QFile::encodeName(QFileInfo(destination).fileName());
+  struct stat existing{};
+  if (::fstatat(parent.fd(), name.constData(), &existing,
+                AT_SYMLINK_NOFOLLOW) == 0)
+    throw Error("Choose a new backup file; existing files are never replaced.");
+  DiskSnapshot snapshot(QFileInfo(destination).absolutePath());
+  QFile out(snapshot.file());
+  createSnapshotFile(out);
+  out.close();
+  snapshot.open();
+  copyDatabase(db, snapshot.database.get());
+  snapshot.configure("PRAGMA journal_mode=DELETE;");
+  snapshot.database.reset();
+  SafeFile completed(snapshot.file());
+  if (::fsync(completed.fd()))
+    throw Error("Cannot sync backup to disk; original database retained.");
+  SafeFile temporary(snapshot.directory.path(), {}, true);
+  // The temporary snapshot is on the destination filesystem. Publish it only
+  // once complete, with no overwrite and no symlink-following window.
+  if (::linkat(temporary.fd(), "snapshot.sqlite", parent.fd(),
+               name.constData(), 0))
+    throw Error("Cannot publish backup. Choose a new file and check free disk "
+                "space and folder permissions; original database retained.");
+  if (::fsync(parent.fd()))
+    throw Error("Backup was written, but its folder could not be synced.");
 }
 QJsonObject Library::inspectBackup(const QString &file) const {
   auto snapshot = readSnapshot(file);
-  return validateSnapshot(snapshot.get());
+  return validateSnapshot(snapshot->database.get());
 }
 void Library::restore(const QString &file) {
   if (readonly)
     throw Error("Profile is read-only.");
   auto snapshot = readSnapshot(file);
-  validateSnapshot(snapshot.get());
+  validateSnapshot(snapshot->database.get());
   backup(profile + "/rollback-" +
          QString::number(QDateTime::currentMSecsSinceEpoch()) + ".gene-backup");
-  copyDatabase(snapshot.get(), db);
+  copyDatabase(snapshot->database.get(), db);
+  migrate();
   undos.clear();
 }
 QMap<QString, QStringList> Library::collections() const {

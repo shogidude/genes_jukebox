@@ -241,6 +241,82 @@ private slots:
     QVERIFY(!QFileInfo::exists(root + "/missing-portable"));
     QVERIFY_THROWS_EXCEPTION(Error, Library other(root + "/profile"));
   }
+  void diskBackupsAndMigration() {
+    QTemporaryDir temporary;
+    QString root = QFileInfo(temporary.path()).canonicalFilePath();
+    QString profile = root + "/profile";
+    // The normal suite stays small; release checks run this same production
+    // path above SQLite's 2 GiB allocation boundary, using generated data only.
+    int mib = qEnvironmentVariableIntValue("GENE_BACKUP_TEST_MIB");
+    if (!mib)
+      mib = 24;
+    QVERIFY(mib >= 8 && mib <= 4096);
+    int count = (mib + 7) / 8;
+    qint64 imageBytes = qint64(count) * 8 * 1024 * 1024;
+    Id playlist;
+    QVector<Id> ids;
+    {
+      Library db(profile);
+      db.transaction([&] {
+        for (int i = 0; i < count; ++i) {
+          // SQL avoids nested import transactions and allocates no giant blob
+          // in the test process.
+          db.sql("INSERT INTO tracks(path,data) VALUES(?,?)",
+                 {QString("/fictional/large-library/%1.flac").arg(i),
+                  QString("{\"title\":\"Generated\",\"rating\":4}")});
+          auto id = db.sql("SELECT last_insert_rowid()")[0][0].toLongLong();
+          ids << id;
+          db.sql("INSERT INTO artwork(track_id,image) VALUES(?,zeroblob(?))",
+                 {id, 8 * 1024 * 1024});
+        }
+      });
+      playlist = db.createPlaylist("Preserved repeats", {ids[0], ids[0]});
+      db.setSetting("theme", "Dark");
+      db.sql("DROP TABLE cover_jobs");
+      db.sql("DROP TABLE cover_overrides");
+      db.sql("DROP TABLE cover_images");
+      db.sql("PRAGMA user_version=1");
+    }
+    QVERIFY(QFileInfo(profile + "/library.sqlite").size() > imageBytes);
+    Library db(profile, false);
+    QCOMPARE(db.sql("PRAGMA user_version")[0][0].toInt(), 2);
+    auto backups = QDir(profile).entryList({"pre-migration-*.gene-backup"});
+    QCOMPARE(backups.size(), 1);
+    QString before = profile + "/" + backups[0];
+    QVERIFY(QFileInfo(before).size() > imageBytes);
+    QCOMPARE(db.inspectBackup(before)["tracks"].toInt(), count);
+    Library restored(root + "/restored");
+    restored.restore(before);
+    QCOMPARE(restored.sql("PRAGMA user_version")[0][0].toInt(), 2);
+    QCOMPARE(restored.select().size(), count);
+    QCOMPARE(restored.resolve(playlist), QVector<Id>({ids[0], ids[0]}));
+    QCOMPARE(restored.track(ids[0]).rating, 4);
+    QCOMPARE(restored.setting("theme").toString(), QString("Dark"));
+    QCOMPARE(restored.sql("SELECT sum(length(image)) FROM artwork")[0][0]
+                 .toLongLong(), imageBytes);
+    QString manual = root + "/manual.gene-backup";
+    db.backup(manual);
+    QCOMPARE(db.inspectBackup(manual)["tracks"].toInt(), count);
+    QFile snapshot(manual);
+    QVERIFY(snapshot.open(QIODevice::ReadOnly));
+    auto header = snapshot.read(100);
+    QCOMPARE(header.mid(18, 2), QByteArray(2, '\1'));
+    QVERIFY(!(snapshot.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+    snapshot.close();
+    QVERIFY_THROWS_EXCEPTION(Error, db.backup(manual));
+    QVERIFY(QFile::link(manual, root + "/linked.gene-backup"));
+    QVERIFY_THROWS_EXCEPTION(Error, db.backup(root + "/linked.gene-backup"));
+    QVERIFY_THROWS_EXCEPTION(Error, db.inspectBackup(root + "/linked.gene-backup"));
+    // A WAL-format import must not discover or open adjacent sidecars.
+    header[18] = header[19] = 2;
+    writeNewFile(root + "/wal.gene-backup", header);
+    QVERIFY_THROWS_EXCEPTION(Error, restored.restore(root + "/wal.gene-backup"));
+    QCOMPARE(restored.select().size(), count);
+    QVERIFY(QDir(root).entryList({".gene-snapshot-*"},
+                               QDir::Dirs | QDir::Hidden).isEmpty());
+    QVERIFY(QDir(profile).entryList({".gene-snapshot-*"},
+                                  QDir::Dirs | QDir::Hidden).isEmpty());
+  }
   void duplicateVariantsAndDateBoundary() {
     QTemporaryDir temporary;
     QString root = QFileInfo(temporary.path()).canonicalFilePath();
@@ -386,7 +462,7 @@ private slots:
       QCOMPARE(child.exitCode(), 71);
       Library db(profile, false);
       QCOMPARE(db.select().size(), 1);
-      QCOMPARE(db.sql("PRAGMA user_version")[0][0].toInt(), 1);
+      QCOMPARE(db.sql("PRAGMA user_version")[0][0].toInt(), 2);
       QVERIFY(db.sql("SELECT name FROM sqlite_master WHERE "
                      "name='incomplete_upgrade'")
                   .isEmpty());

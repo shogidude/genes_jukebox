@@ -354,17 +354,23 @@ private slots:
     };
     QVERIFY(!split->isChecked());
     QCOMPARE(groups->headerItem()->text(0), "Album");
+    QCOMPARE(groups->headerItem()->text(1), "Artists");
+    QCOMPARE(groups->headerItem()->text(2), "Tracks");
     QCOMPARE(groups->topLevelItemCount(), 4);
     QCOMPARE(groups->currentItem()->text(0), "One Record");
-    QCOMPARE(groups->currentItem()->text(1), "3");
+    QCOMPARE(groups->currentItem()->text(1), "Red, Blue");
+    QCOMPARE(groups->currentItem()->toolTip(1), "Red, Blue");
+    QCOMPARE(groups->currentItem()->text(2), "3");
     QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
     choose("One Record · Deluxe");
+    QCOMPARE(groups->currentItem()->text(1), "Blue");
     QCOMPARE(visibleIds(), QVector<Id>({ids[3]}));
     choose("One Record");
     QTest::mouseClick(split, Qt::LeftButton);
     QVERIFY(split->isChecked());
     QCOMPARE(groups->topLevelItemCount(), 5);
     QCOMPARE(groups->headerItem()->text(0), "Album / artist");
+    QCOMPARE(groups->columnCount(), 2);
     choose("One Record · Blue");
     QCOMPARE(visibleIds(), QVector<Id>({ids[1]}));
     QTest::mouseClick(split, Qt::LeftButton);
@@ -372,6 +378,9 @@ private slots:
     QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
     window.refresh();
     QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
+    QVERIFY(window.grab().save(
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+        "/albums-artists-normal.png"));
     window.resize(850, 650);
     QTest::qWait(100);
     QVERIFY(window.grab().save(
@@ -421,6 +430,33 @@ private slots:
       QVERIFY(!option->isChecked());
       QCOMPARE(restored->currentItem()->text(0), "One Record");
       QCOMPARE(reopened.trackTable()->model()->rowCount(), 3);
+      QCOMPARE(restored->currentItem()->text(1), "Red, Blue");
+      const auto originalFirst = db.track(ids[0]);
+      const auto originalLast = db.track(ids[2]);
+      auto changed = originalFirst;
+      changed.artist = " blue ";
+      db.update(changed, false);
+      reopened.refresh();
+      QCOMPARE(restored->currentItem()->text(1), "Blue, Red");
+      changed = originalLast;
+      changed.artist.clear(); // Fall back to the album artist when necessary.
+      db.update(changed, false);
+      reopened.refresh();
+      QCOMPARE(restored->currentItem()->text(1), "Blue, Red");
+      changed.albumArtist.clear();
+      db.update(changed, false);
+      reopened.refresh();
+      QCOMPARE(restored->currentItem()->text(1), "Blue, Unknown artist");
+      db.update(originalFirst, false);
+      changed = originalLast;
+      changed.removed = true;
+      db.update(changed, false);
+      reopened.refresh();
+      QCOMPARE(restored->currentItem()->text(1), "Blue, Red"); // Tied counts.
+      QCOMPARE(restored->currentItem()->text(2), "2");
+      db.update(originalLast, false);
+      reopened.refresh();
+      QCOMPARE(restored->currentItem()->text(1), "Red, Blue");
       // Inconsistent release metadata must not pull a different title into
       // the selected album. Grouping is a presentation choice.
       const auto other = db.track(ids[4]);
@@ -431,6 +467,7 @@ private slots:
       QCOMPARE(reopened.trackTable()->model()->rowCount(), 3);
       auto otherAlbum = restored->findItems("Other Record", Qt::MatchExactly);
       QCOMPARE(otherAlbum.size(), 1);
+      QCOMPARE(otherAlbum[0]->text(1), "Other");
       restored->setCurrentItem(otherAlbum[0]);
       QCOMPARE(reopened.trackTable()->model()->rowCount(), 1);
       QCOMPARE(reopened.trackTable()

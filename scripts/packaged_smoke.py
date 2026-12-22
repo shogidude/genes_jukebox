@@ -9,7 +9,7 @@ def main():
     if not stage.is_dir():raise RuntimeError('Build and package first: .tools/bin/python scripts/package.py')
     archive=ROOT/'dist'/f'GenesJukebox-0.1.0-{system.lower()}-{arch}-personal.tar.gz'
     if not archive.is_file():raise RuntimeError('Missing packaged archive: '+str(archive))
-    evidence=ROOT/'docs/evidence'/f'packaged-{system.lower()}-{arch}';evidence.mkdir(parents=True,exist_ok=True)
+    evidence=pathlib.Path(os.environ.get('GENE_PACKAGE_EVIDENCE_DIR',str(ROOT/'docs/evidence'/f'packaged-{system.lower()}-{arch}')));evidence.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='gene-package-check-') as temporary:
         clean=pathlib.Path(temporary).resolve();bundle=clean/'installed'
         with tarfile.open(archive) as packed:packed.extractall(clean/'unpacked',filter='data')
@@ -57,7 +57,7 @@ def main():
                 if not seek['finite'] or seek['rms']<.04 or abs(seek['frames']/48000-(duration-at))>.15:raise RuntimeError('Packaged seek failed: '+name)
                 seeks.append({'seconds':at,'frames':seek['frames']})
             results.append({'file':name,'codec':report['codec'],'frames':report['frames'],'duration':duration,'rms':report['rms'],'markerAmplitudes':markers,'seeks':seeks})
-        for name in ('gene-tests','gene-audio-tests','gene-ui-tests'):
+        for name in ('gene-tests','gene-audio-tests','gene-ui-tests','gene-cover-tests'):
             tested=run([binaries/name],timeout=300);(evidence/(name+'.txt')).write_text(tested.stdout+tested.stderr)
         native_output='blocked: no physical Linux audio device in this environment'
         desktop_env=dict(env);desktop_output=output/'desktop';desktop_output.mkdir()
@@ -72,6 +72,10 @@ def main():
             desktop_env['QT_QPA_PLATFORM']='xcb'
             desktop_args=['/usr/bin/xvfb-run','-a',*desktop_args]
         desktop=run(desktop_args,environment=desktop_env)
+        cover_args=[binaries/'gene-cover-tests','nativeDialogWorkflow']
+        if system!='Darwin':cover_args=['/usr/bin/xvfb-run','-a',*cover_args]
+        covers=run(cover_args,environment=desktop_env)
+        (evidence/'desktop-covers.txt').write_text(covers.stdout+covers.stderr)
         (evidence/'desktop-ui.txt').write_text(desktop.stdout+desktop.stderr)
         for path in desktop_output.iterdir():shutil.copy2(path,evidence/('desktop-'+path.name))
         desktop_launch=[executable,'--profile',clean/'first-profile','--test-sink','--quit-after','500']
@@ -84,6 +88,11 @@ def main():
             if path.suffix in {'.json','.png'}:shutil.copy2(path,evidence/path.name)
         audit=json.loads((resources/'dependency-audit.json').read_text())
         report={'platform':system,'architecture':arch,'relocatedOutsideCheckout':True,'freshProfileAndReopen':'passed','generatedFixtures':results,'productionUiHelper':'scan confirmation and Add Selected, read-only integrity, keyboard playlist editing, one-time privacy, soak and 100k visible filtering passed','desktopUi':'Cocoa with Metal requested' if system=='Darwin' else 'X11 under Xvfb','nativeOutput':native_output,'internetAttempts':0,'instrumentation':'denied socket(AF_INET/AF_INET6), internet connect, and getaddrinfo; not a kernel packet capture','dependencyAudit':audit['personalPackageDependencyCheck'],'executableSHA256':hashlib.sha256(executable.read_bytes()).hexdigest()}
+        manifest=json.loads((resources/'source-build.json').read_text())
+        for filename,digest in manifest['sourceFiles'].items():
+            if hashlib.sha256((ROOT/filename).read_bytes()).hexdigest()!=digest:raise RuntimeError('Package source manifest differs: '+filename)
+        report['sourceManifestMatchesCheckout']=True
+        report['coverArtwork']='Storage/migration, conservative matching, throttle/retry/cancel/resume, image bounds, review/apply, local picker, undo and native dialog passed using a deterministic transport; no public API requests in this offline check.'
         report['archiveSHA256']=hashlib.sha256(archive.read_bytes()).hexdigest()
         report['verifiedByExtractingArchive']=True
         (evidence/'report.json').write_text(json.dumps(report,indent=2)+'\n')

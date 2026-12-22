@@ -35,24 +35,27 @@ def main():
             marker.touch()
     qt = D / 'src/qtbase-everywhere-src-6.12.1'
     native_plugin = PREFIX / ('plugins/platforms/libqcocoa.dylib' if platform.system() == 'Darwin' else 'plugins/platforms/libqxcb.so')
-    if not (PREFIX / 'lib/cmake/Qt6/Qt6Config.cmake').exists() or not native_plugin.exists():
+    if not (PREFIX / 'lib/cmake/Qt6/Qt6Config.cmake').exists() or not native_plugin.exists() or not (PREFIX / 'lib/cmake/Qt6Network/Qt6NetworkConfig.cmake').exists() or not (D / 'build/qt/cover-network-v1.complete').exists():
         args = ['cmake', '--fresh', '-S', qt, '-B', D/'build/qt', '-G', 'Ninja',
                 '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_INSTALL_PREFIX='+str(PREFIX),
                 '-DQT_BUILD_EXAMPLES=OFF', '-DQT_BUILD_TESTS=OFF', '-DBUILD_SHARED_LIBS=ON',
-                '-DFEATURE_network=OFF', '-DFEATURE_sql=OFF', '-DINPUT_opengl=no', '-DFEATURE_opengl=OFF',
+                '-DFEATURE_network=ON', '-DFEATURE_ssl=ON', '-DFEATURE_tuiotouch=OFF', '-DFEATURE_sql=OFF', '-DINPUT_opengl=no', '-DFEATURE_opengl=OFF',
                 '-DFEATURE_printsupport=OFF', '-DFEATURE_icu=OFF', '-DFEATURE_glib=OFF',
                 '-DFEATURE_system_pcre2=OFF', '-DFEATURE_system_zlib=OFF',
                 '-DFEATURE_system_libpng=OFF', '-DFEATURE_system_libjpeg=OFF',
                 '-DFEATURE_system_harfbuzz=OFF', '-DQT_GENERATE_SBOM=ON']
         if platform.system() == 'Darwin':
-            args += ['-DFEATURE_framework=OFF', '-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0', '-DQT_NO_XCODE_MIN_VERSION_CHECK=ON', '-DCMAKE_CXX_FLAGS='+ENV['CXXFLAGS'], '-DCMAKE_OBJCXX_FLAGS='+ENV['OBJCXXFLAGS']]
+            args += ['-DFEATURE_framework=OFF', '-DFEATURE_openssl=OFF', '-DFEATURE_securetransport=ON', '-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0', '-DQT_NO_XCODE_MIN_VERSION_CHECK=ON', '-DCMAKE_CXX_FLAGS='+ENV['CXXFLAGS'], '-DCMAKE_OBJCXX_FLAGS='+ENV['OBJCXXFLAGS']]
         else:
-            args += ['-DFEATURE_xcb=ON', '-DQT_QPA_DEFAULT_PLATFORM=xcb']
+            args += ['-DFEATURE_xcb=ON', '-DFEATURE_openssl_linked=ON', '-DQT_QPA_DEFAULT_PLATFORM=xcb']
         run(*args)
         run('cmake', '--build', D/'build/qt', '--parallel', JOBS)
         run('cmake', '--install', D/'build/qt')
         if not native_plugin.exists():
             raise RuntimeError('Required native desktop plugin was not built: '+str(native_plugin))
+        tls_plugin = PREFIX / ('plugins/tls/libqsecuretransportbackend.dylib' if platform.system() == 'Darwin' else 'plugins/tls/libqopensslbackend.so')
+        if not tls_plugin.exists(): raise RuntimeError('Required verified TLS backend missing: '+str(tls_plugin))
+        (D / 'build/qt/cover-network-v1.complete').touch()
     ff = D / 'src/ffmpeg-9.1'
     if not (D / 'build/ffmpeg/deployment-v2.complete').exists():
         b = D/'build/ffmpeg'; b.mkdir(exist_ok=True)

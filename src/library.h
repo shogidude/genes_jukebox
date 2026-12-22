@@ -11,6 +11,12 @@ struct Query {
   int limit = 0;
   double durationLimit = 0;
 };
+struct CoverChange {
+  QVector<Id> tracks;
+  QByteArray image; // Empty removes the override, revealing embedded artwork.
+  QJsonObject source;
+  bool onlyMissing = false;
+};
 class Library {
 public:
   explicit Library(const QString &profile, bool create = true,
@@ -69,6 +75,10 @@ public:
   void exportM3u(const QString &, const QVector<Id> &,
                  bool overwrite = false) const;
   void checkpoint();
+  QByteArray coverImage(Id) const;
+  QJsonObject coverSource(Id) const;
+  bool hasCover(Id) const;
+  int changeCovers(const QVector<CoverChange> &);
 
 private:
   sqlite3 *db = nullptr;

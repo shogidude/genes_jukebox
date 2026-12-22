@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
              "interrupted.flac','{\"title\":\"Uncommitted\"}')");
     else {
       db.sql("CREATE TABLE incomplete_upgrade(value TEXT)");
-      db.sql("PRAGMA user_version=2");
+      db.sql("PRAGMA user_version=3");
     }
     std::_Exit(
         71); // Simulate power/process loss before the transaction commits.

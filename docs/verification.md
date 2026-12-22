@@ -2,6 +2,39 @@
 
 This record separates production-code tests, actual native output, emulated Linux execution, and hardware checks that remain unavailable. All fixtures are original generated signals with fictional metadata. The owner separately authorized a read-only compatibility sample from their music folder; it is not part of the fixture set or package.
 
+## Large-library startup backup fix
+
+A schema-1 library larger than SQLite's single-allocation ceiling reproduced “Cannot serialize backup” during the cover-art migration. Backup creation now uses SQLite's online backup API with a small disk page cache and a private temporary database on the destination filesystem. The finished standalone snapshot is synced and published without replacing existing files. Backup inspection and restoration stream into a private temporary file instead of deserializing the whole database; the old 512 MB restore ceiling is removed. Per-record limits, read-only source access, source-change detection, standalone-header checks, schema validation and rollback copies remain enforced. Failed constructor initialization closes its database connection.
+
+`diskBackupsAndMigration` covers schema-1 upgrade, pre-migration and manual snapshots, restoring an older schema, artwork byte counts, repeated playlist entries, ratings/settings, private permissions, existing-file and symlink rejection, malformed/WAL-format rejection and temporary-file cleanup. It uses 24 MiB of generated data normally; `GENE_BACKUP_TEST_MIB=2056` exercises the same path above 2 GiB. The original implementation reproduced the reported error with that fixture; the repaired implementation passed with bounded memory. Source, extracted-package and owner-profile-copy results are retained under Git-ignored `docs/evidence/large-backup/`. Owner data stays local and is excluded from packages and screenshots. Earlier provider and hardware limitations remain unchanged.
+
+## Artists in the combined album list
+
+The combined Albums view now displays Album, Artists and Tracks columns. Artists are unique normalized track credits, ranked by track count with alphabetical ties. Missing Artist tags fall back to Album Artist, then Unknown artist. Removed tracks do not contribute. Artist lists respect the same album/edition grouping as the displayed rows, including inconsistent release identifiers. Full lists are available as tooltips, and the pane can be widened. Split-by-artist and other group browsers keep their two-column layouts.
+
+The existing production `albumGrouping` check verifies ranking, ties, normalization, fallback/unknown credits, removal and refresh, edition boundaries, saved selection and playback through compilation EOF. Targeted native and extracted-package checks also cover sidebar navigation, displayed-list playback, keyboard workflows and session/privacy behavior. Normal and 850×650 layouts are inspected. Evidence and repeatable package/integrity checks are retained under Git-ignored `docs/evidence/album-artists/`. This is a presentation change; no owner music or remote services are accessed. The previous cover-art verification and provider-availability limitations remain the baseline.
+
+## Requested cover artwork lookup
+
+The owner authorized optional MusicBrainz and Cover Art Archive searches, bulk missing-cover lookup, and remote/local replacement. This supersedes the original ban on artwork network requests only for explicit cover actions. Startup, playback, library browsing, imports, saved artwork and Spotify behavior retain their offline boundaries. No owner music was read for this change.
+
+`gene-cover-tests` exercises schema-1 migration and older-backup restoration, embedded/override separation, persistent cached artwork, backup inclusion, deduplication, undo, album/folder/edition/compilation boundaries, incomplete metadata, conservative preselection, partially covered albums, alternate editions, malformed responses, missing front covers, image and URL bounds, rate spacing, Retry-After, outage-triggered queue pause, cancellation with late callbacks, retry, saved checkmarks and offline resume. Native Cocoa and X11/Xvfb workflow checks prepare scopes, preview candidates, apply, pick a local image through the Qt file dialog, undo, restore embedded art, and reopen the separate queues. Normal, 850×650 and enlarged-text screenshots are inspected. Widget file dialogs are selected during automation; the OS-native chooser remains supplied by Qt in normal use.
+
+Final source checks: 10 artwork, 11 core, 16 UI and 40 audio passes on both macOS and emulated Ubuntu. The full UI suites cover album grouping, navigation, playback continuation, scanning, keyboard actions and 100,000-row filtering. The explicit `gene-cover-check --public-example` utility fetches the CAA documentation's public release metadata, performs the production search and candidate download, and reports the decoded image and TLS backend. It never opens a user library. Real public requests are separate from the deterministic suite and offline audit.
+
+Both packages include Qt Network and the native verified-TLS plugin (Secure Transport on macOS, system OpenSSL 3 on Ubuntu). The dependency audit retains the added Public Suffix List MPL-2.0 and libpsl BSD notices and corresponding source. FFmpeg remains network-disabled. Qt TUIO discovery is disabled. No remote artwork or credentials are packaged. The Linux runtime additionally requires `libssl3t64` and `ca-certificates`.
+
+Evidence is retained under Git-ignored `docs/evidence/cover-art/`. `packaged-darwin-arm64/` and `packaged-linux-x86_64/` there contain the extracted-bundle offline checks; `public-packaged-*/` contains the explicit online result and plugin-loading log. These checks include the full bundled suites, native cover dialog, fresh launch/reopen, source-manifest comparison and denied-internet audit. `verify-public-package.py` and `verify-integrity.py` in that directory repeat the public probe and archive/stage/source reconciliation. `integrity.json` and `dist/SHA256SUMS` identify the delivered files. Tests and packages are local; no hosted CI or publication was performed.
+
+Resolved development failures are preserved: temporary fixture paths initially crossed macOS's `/var` symlink, the first dialog exceeded the narrow height, and early image-picker automation selected a file before Qt finished loading its folder. Canonical fixture paths, a responsive preview/layout and waiting for the picker model fixed these; the final assertions remain. The production undo callback was also corrected to use the library's existing transaction. Final review tightened interrupted-download handling: a 200 status header cannot turn an incomplete transfer into a successful cover. Physical Linux audio and the existing hardware limitations below remain unverified.
+
+```sh
+QT_QPA_PLATFORM=cocoa GENE_EVIDENCE_DIR="$PWD/docs/evidence/cover-art" build/gene-cover-tests
+GENE_PACKAGE_EVIDENCE_DIR="$PWD/docs/evidence/cover-art/packaged-darwin-arm64" .tools/bin/python scripts/packaged_smoke.py
+# An explicit internet request, using only the documented public fixture:
+build/gene-cover-check --public-example
+```
+
 ## Recursive-scan default update
 
 The owner subsequently requested recursive scanning. **Include subfolders** now starts checked for every explicitly selected folder, superseding §1’s original default. Folder confirmation and result approval still apply; the listener can uncheck recursion per folder. Links and nested mounts remain excluded. The existing `scanReviewAndIntegrity` UI check now imports a generated track two folders deep, verifies the nonrecursive option excludes it, and checks source bytes and directory entries remain unchanged. Update-specific packaged results are in `docs/evidence/recursive-scan/`; the earlier full-release evidence is retained as the baseline.
@@ -142,7 +175,7 @@ Feature groups beyond the acceptance rows remain reachable through the actual me
 
 | Check | Result |
 | --- | --- |
-| Disabled integration | **Pass.** Standard build has no provider adapter, service login, network client, or credentials. Local packaged suites run independently. |
+| Disabled integration | **Pass.** Standard build has no Spotify adapter, service login, Spotify network client, or credentials. Optional cover lookup uses an independent, explicitly requested HTTPS client. Local packaged suites run independently. |
 | Review and presentation | **Pass activation gate; provider layout excluded.** CMake rejects enablement; `SourceBoundary` denies unresolved activation. |
 | Authorization | **Unrun / permission prerequisite.** No OAuth or transport implementation is created. |
 | Spotify favorites | **Unrun / permission prerequisite.** |
