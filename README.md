@@ -6,7 +6,7 @@ The player starts with an empty local library. Choose **Scan Selected Folders…
 
 Double-click a song or select it and press Return to play from that row through the rest of the displayed list, using the current filters and sort. Selecting several songs plays only that selection. Shuffle, repeat, and Stop After This Track still follow their chosen settings.
 
-**Music** returns to the complete track list. **Artists** and **Albums** open browsing lists beside the tracks; choose an artist or release to narrow the list. **Album Collections** and **Folders** browse saved collections and indexed paths. Switching sidebar views clears the previous search and filters. Favorites, Never Played, Unfinished, and Not in Playlists show their respective subsets.
+**Music** returns to the complete track list. **Artists** and **Albums** open browsing lists beside the tracks; choose an artist or album to narrow the list. Albums group by title by default, keeping compilation tracks together and editions separate. Turn on **Split by artist** in Albums for artist-specific release rows; your choice is remembered. **Album Collections** and **Folders** browse saved collections and indexed paths. Switching sidebar views clears the previous search and filters. Favorites, Never Played, Unfinished, and Not in Playlists show their respective subsets.
 
 Personal packages are in `dist/`; launch the Mac app with `open 'dist/personal-darwin-arm64/Gene’s Jukebox.app'`. Unpack the Linux archive on Ubuntu 24.04 x86-64 and run `./personal-linux-x86_64/genes-jukebox`. Checksums are in `dist/SHA256SUMS`. Linux was exercised under x86-64 emulation; physical Linux audio remains unverified.
 

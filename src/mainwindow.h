@@ -37,6 +37,7 @@ private:
   TrackModel *model;
   QLineEdit *search;
   QComboBox *scope, *shuffle, *repeat;
+  QCheckBox *splitAlbumsByArtist;
   QListWidget *genres, *artists, *albums;
   QLineEdit *year, *folder;
   QWidget *browser;

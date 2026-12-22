@@ -5,6 +5,13 @@
 #include <QtConcurrent>
 #include <cmath>
 namespace gene {
+namespace {
+const QString albumBrowseGroup =
+    "json_array(gene_fold(coalesce(json_extract(data,'$.album'),'')),"
+    "gene_fold(coalesce(json_extract(data,'$.edition'),'')),"
+    "CASE WHEN trim(coalesce(json_extract(data,'$.album'),''))='' "
+    "THEN release_key ELSE '' END)";
+}
 MainWindow::MainWindow(Library &d, bool test) : db(d), audio(test) {
   setObjectName("GeneMainWindow");
   setWindowTitle("Gene’s Jukebox");
@@ -304,7 +311,38 @@ void MainWindow::buildUi() {
   viewHeading->setObjectName("viewHeading");
   viewHeading->setWordWrap(true);
   viewHeading->setStyleSheet("font-weight: 600;");
-  rightLayout->addWidget(viewHeading);
+  auto *viewControls = new QHBoxLayout;
+  viewControls->addWidget(viewHeading, 1);
+  splitAlbumsByArtist = new QCheckBox("Split by artist");
+  splitAlbumsByArtist->setObjectName("splitAlbumsByArtist");
+  splitAlbumsByArtist->setAccessibleName("Split albums by artist");
+  splitAlbumsByArtist->setChecked(
+      db.setting("splitAlbumsByArtist", false).toBool());
+  splitAlbumsByArtist->hide();
+  viewControls->addWidget(splitAlbumsByArtist);
+  rightLayout->addLayout(viewControls);
+  connect(splitAlbumsByArtist, &QCheckBox::toggled, this, [this](bool split) {
+    guarded([&] {
+      db.setSetting("splitAlbumsByArtist", split);
+      if (view == "Albums") {
+        if (browseFiltered && browseGroups->currentItem()) {
+          if (split) {
+            const auto releases = browseGroups->currentItem()
+                                      ->data(0, Qt::UserRole + 1)
+                                      .toStringList();
+            const auto previous = db.setting("albumArtistSelection").toString();
+            browseValue =
+                releases.contains(previous) ? previous : releases.value(0);
+          } else
+            db.setSetting("albumArtistSelection", browseValue);
+        }
+        clearViewFilters();
+        refreshBrowseGroups();
+        facets();
+        filter();
+      }
+    });
+  });
   browser = new QWidget;
   auto *bl = new QVBoxLayout(browser);
   bl->setContentsMargins(0, 0, 0, 0);
@@ -1075,12 +1113,15 @@ void MainWindow::refreshBrowseGroups() {
       QStringList{"Artists", "Albums", "Album Collections", "Folders"}.contains(
           view);
   browseGroups->setVisible(visible);
+  splitAlbumsByArtist->setVisible(view == "Albums");
   if (!visible)
     return;
-  QString noun = view == "Artists"   ? "Artist"
-                 : view == "Albums"  ? "Album / artist"
-                 : view == "Folders" ? "Indexed folder"
-                                     : "Collection";
+  QString noun =
+      view == "Artists" ? "Artist"
+      : view == "Albums"
+          ? (splitAlbumsByArtist->isChecked() ? "Album / artist" : "Album")
+      : view == "Folders" ? "Indexed folder"
+                          : "Collection";
   browseGroups->setHeaderLabels({noun, "Tracks"});
   browseGroups->header()->setStretchLastSection(false);
   browseGroups->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -1103,6 +1144,27 @@ void MainWindow::refreshBrowseGroups() {
       add(row[0].toString(),
           row[1].toString().isEmpty() ? "Unknown artist" : row[1].toString(),
           row[2].toInt());
+  } else if (view == "Albums" && !splitAlbumsByArtist->isChecked()) {
+    const auto rows = db.sql(
+        "SELECT " + albumBrowseGroup +
+        ",min(json_extract(data,'$.album')),"
+        "min(json_extract(data,'$.edition')),count(*),"
+        "json_group_array(DISTINCT release_key) FROM tracks WHERE removed=0 "
+        "GROUP BY " +
+        albumBrowseGroup + " ORDER BY " + albumBrowseGroup);
+    for (const auto &row : rows) {
+      QString label =
+          row[1].toString().isEmpty() ? "Unknown album" : row[1].toString();
+      if (!row[2].toString().isEmpty())
+        label += " · " + row[2].toString();
+      auto item = add(row[0].toString(), label, row[3].toInt());
+      QStringList releases;
+      for (const auto &key :
+           QJsonDocument::fromJson(row[4].toString().toUtf8()).array())
+        releases << key.toString();
+      std::sort(releases.begin(), releases.end());
+      item->setData(0, Qt::UserRole + 1, releases);
+    }
   } else if (view == "Albums") {
     auto rows = db.sql(
         "SELECT release_key,min(json_extract(data,'$.album')),"
@@ -1147,8 +1209,14 @@ void MainWindow::refreshBrowseGroups() {
   if (browseFiltered)
     for (int row = 1; row < browseGroups->topLevelItemCount(); ++row) {
       auto item = browseGroups->topLevelItem(row);
-      if (item->data(0, Qt::UserRole).toString() == browseValue)
+      if (item->data(0, Qt::UserRole).toString() == browseValue ||
+          item->data(0, Qt::UserRole + 1)
+              .toStringList()
+              .contains(browseValue)) {
         selected = item;
+        browseValue = item->data(0, Qt::UserRole).toString();
+        break;
+      }
     }
   browseFiltered = selected != all;
   if (!browseFiltered)
@@ -1204,7 +1272,10 @@ Query MainWindow::viewQuery() const {
     q.parameters << browseValue;
   }
   if (browseFiltered && view == "Albums") {
-    q.where += " AND release_key=?";
+    if (splitAlbumsByArtist->isChecked())
+      q.where += " AND release_key=?";
+    else
+      q.where += " AND " + albumBrowseGroup + "=?";
     q.parameters << browseValue;
   }
   if (browseFiltered && view == "Folders") {
@@ -1249,6 +1320,10 @@ void MainWindow::filter() {
               "track'),id";
     if (view == "Artists")
       q.order.prepend("gene_fold(json_extract(data,'$.artist')),");
+    else if (!splitAlbumsByArtist->isChecked())
+      q.order = albumBrowseGroup +
+                ",json_extract(data,'$.disc'),"
+                "json_extract(data,'$.track'),release_key,id";
   }
   double duration = 0;
   auto ids = db.select(q, &duration);
@@ -1306,12 +1381,13 @@ void MainWindow::filter() {
   else if (view == "Artists")
     title += " · Choose an artist to browse their songs";
   else if (view == "Albums")
-    title += " · Choose a release to browse its tracks";
+    title += " · Choose an album to browse its tracks";
   else if (view == "Album Collections")
     title += " · Choose a collection";
   else if (view == "Folders")
     title += " · Choose an indexed folder";
   viewHeading->setText(global ? "Search results · Entire library" : title);
+  splitAlbumsByArtist->setVisible(!global && view == "Albums");
   browseGroups->setVisible(
       !global &&
       QStringList{"Artists", "Albums", "Album Collections", "Folders"}.contains(

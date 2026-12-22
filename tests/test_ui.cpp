@@ -218,6 +218,11 @@ private slots:
     QVERIFY(window.searchField()->text().isEmpty());
     QVERIFY(groups->isHidden());
     navigate("Albums", true);
+    auto split = window.findChild<QCheckBox *>("splitAlbumsByArtist");
+    QVERIFY(split && split->isVisible());
+    QVERIFY(!split->isChecked());
+    QCOMPARE(groups->topLevelItemCount(), 4);
+    QTest::mouseClick(split, Qt::LeftButton);
     QCOMPARE(groups->topLevelItemCount(), 5);
     chooseGroup("zulu-original");
     QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
@@ -295,6 +300,165 @@ private slots:
              ids[1]);
     QVERIFY(!reopened.engine().playing());
     reopened.close();
+  }
+  void albumGrouping() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    QVector<Track> tracks;
+    const QStringList files{"mp3-vbr.mp3", "vorbis.ogg", "opus.opus",
+                            "native.flac", "integer.wav"};
+    for (int i = 0; i < files.size(); ++i) {
+      Decoder decoder(
+          qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) + "/" +
+          files[i]);
+      auto t = decoder.metadata();
+      t.title = QStringList{"Second Song", "First Song", "Disc Two",
+                            "Bonus Song", "Other Song"}[i];
+      t.artist = i == 0 || i == 2 ? "Red" : i == 4 ? "Other" : "Blue";
+      t.albumArtist = t.artist;
+      t.album = i == 4 ? "Other Record" : "One Record";
+      t.edition = i == 3 ? "Deluxe" : "";
+      t.releaseKey =
+          QStringList{"a-red", "b-blue", "a-red", "c-deluxe", "d-other"}[i];
+      t.disc = i == 2 ? 2 : 1;
+      t.track = i == 0 ? 2 : 1;
+      tracks << t;
+    }
+    const auto ids = db.import(tracks);
+    // An existing profile previously selected the Blue release in Albums.
+    db.setSetting("startup", "Last local session");
+    db.setSetting("lastView", "Albums");
+    db.setSetting("lastBrowseFiltered", true);
+    db.setSetting("lastBrowseValue", "b-blue");
+    MainWindow window(db, true);
+    window.show();
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+    auto groups = window.findChild<QTreeWidget *>("browseGroups");
+    auto split = window.findChild<QCheckBox *>("splitAlbumsByArtist");
+    QVERIFY(groups && split && split->isVisible());
+    auto visibleIds = [&] {
+      QVector<Id> result;
+      auto model = window.trackTable()->model();
+      for (int row = 0; row < model->rowCount(); ++row)
+        result << model->index(row, 0).data(Qt::UserRole).toLongLong();
+      return result;
+    };
+    auto choose = [&](const QString &label) {
+      auto items = groups->findItems(label, Qt::MatchExactly);
+      QCOMPARE(items.size(), 1);
+      groups->scrollToItem(items[0]);
+      QTest::mouseClick(groups->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        groups->visualItemRect(items[0]).center());
+    };
+    QVERIFY(!split->isChecked());
+    QCOMPARE(groups->headerItem()->text(0), "Album");
+    QCOMPARE(groups->topLevelItemCount(), 4);
+    QCOMPARE(groups->currentItem()->text(0), "One Record");
+    QCOMPARE(groups->currentItem()->text(1), "3");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
+    choose("One Record · Deluxe");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[3]}));
+    choose("One Record");
+    QTest::mouseClick(split, Qt::LeftButton);
+    QVERIFY(split->isChecked());
+    QCOMPARE(groups->topLevelItemCount(), 5);
+    QCOMPARE(groups->headerItem()->text(0), "Album / artist");
+    choose("One Record · Blue");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1]}));
+    QTest::mouseClick(split, Qt::LeftButton);
+    QCOMPARE(groups->currentItem()->text(0), "One Record");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
+    window.refresh();
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0], ids[2]}));
+    window.resize(850, 650);
+    QTest::qWait(100);
+    QVERIFY(window.grab().save(
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+        "/albums-combined.png"));
+    window.trackTable()->selectRow(0);
+    window.trackTable()->setFocus();
+    QTest::keyClick(window.trackTable(), Qt::Key_Return);
+    QTRY_VERIFY_WITH_TIMEOUT(window.engine().bufferedFrames() > 4096, 5000);
+    std::array<float, 2048> samples;
+    const QVector<Id> ordered{ids[1], ids[0], ids[2]};
+    for (int item = 0; item < ordered.size(); ++item) {
+      QCOMPARE(window.engine().currentItem(), item);
+      QVERIFY(window.engine().playing());
+      QTRY_VERIFY(window.findChild<QLabel *>("nowPlaying")
+                      ->text()
+                      .startsWith(db.track(ordered[item]).title));
+      QElapsedTimer timer;
+      timer.start();
+      while (window.engine().playing() &&
+             window.engine().currentItem() == item && timer.elapsed() < 5000) {
+        if (window.engine().bufferedFrames() >= 1024 ||
+            window.engine().decodingFinished())
+          window.engine().render(samples.data(), 1024);
+        QCoreApplication::processEvents();
+        QTest::qWait(1);
+      }
+      QVERIFY2(timer.elapsed() < 5000,
+               "Compilation playback did not reach the next boundary");
+    }
+    QVERIFY(!window.engine().playing());
+    QVERIFY(window.engine().decodingFinished());
+    QCOMPARE(window.engine().bufferedFrames(), 0);
+    window.close();
+    for (int i = 0; i < ids.size(); ++i) {
+      const auto saved = db.track(ids[i]);
+      QCOMPARE(saved.releaseKey, tracks[i].releaseKey);
+      QCOMPARE(saved.album, tracks[i].album);
+      QCOMPARE(saved.artist, tracks[i].artist);
+      QCOMPARE(saved.albumArtist, tracks[i].albumArtist);
+      QCOMPARE(saved.plays, i < 3 ? 1 : 0);
+    }
+    {
+      MainWindow reopened(db, true);
+      auto option = reopened.findChild<QCheckBox *>("splitAlbumsByArtist");
+      auto restored = reopened.findChild<QTreeWidget *>("browseGroups");
+      QVERIFY(!option->isChecked());
+      QCOMPARE(restored->currentItem()->text(0), "One Record");
+      QCOMPARE(reopened.trackTable()->model()->rowCount(), 3);
+      // Inconsistent release metadata must not pull a different title into
+      // the selected album. Grouping is a presentation choice.
+      const auto other = db.track(ids[4]);
+      auto sharedKey = other;
+      sharedKey.releaseKey = tracks[0].releaseKey;
+      db.update(sharedKey, false);
+      reopened.refresh();
+      QCOMPARE(reopened.trackTable()->model()->rowCount(), 3);
+      auto otherAlbum = restored->findItems("Other Record", Qt::MatchExactly);
+      QCOMPARE(otherAlbum.size(), 1);
+      restored->setCurrentItem(otherAlbum[0]);
+      QCOMPARE(reopened.trackTable()->model()->rowCount(), 1);
+      QCOMPARE(reopened.trackTable()
+                   ->model()
+                   ->index(0, 0)
+                   .data(Qt::UserRole)
+                   .toLongLong(),
+               ids[4]);
+      db.update(other, false);
+      reopened.refresh();
+      auto originalAlbum = restored->findItems("One Record", Qt::MatchExactly);
+      QCOMPARE(originalAlbum.size(), 1);
+      restored->setCurrentItem(originalAlbum[0]);
+      option->setChecked(true);
+      QCOMPARE(restored->currentItem()->text(0), "One Record · Blue");
+      QCOMPARE(reopened.trackTable()->model()->rowCount(), 1);
+      reopened.close();
+    }
+    MainWindow splitRestored(db, true);
+    QVERIFY(splitRestored.findChild<QCheckBox *>("splitAlbumsByArtist")
+                ->isChecked());
+    QCOMPARE(splitRestored.findChild<QTreeWidget *>("browseGroups")
+                 ->currentItem()
+                 ->text(0),
+             "One Record · Blue");
+    QCOMPARE(splitRestored.trackTable()->model()->rowCount(), 1);
+    QVERIFY(!splitRestored.engine().playing());
+    splitRestored.close();
   }
   void playFromDisplayedTrack_data() {
     QTest::addColumn<bool>("playlist");

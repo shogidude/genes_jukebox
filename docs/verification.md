@@ -20,6 +20,12 @@ Music, Artists, and Albums previously shared the same presentation; sidebar swit
 
 The `sidebarNavigation` production UI check uses fictional indexed paths and metadata. Mouse and keyboard actions verify every sidebar destination, same-title album separation, disc/track ordering, unknown artists and an artist literally named All, folder descendants, collection ordering, repeated playlists, smart playlists, view-specific subsets, search scope, stale-filter clearing, modal destinations, and paused startup restoration. Normal and 850×650 screenshots are inspected. The existing playback, keyboard, scan, soak, and 100,000-row filtering checks cover regressions. Evidence and relocated-package verification for this update are retained locally under Git-ignored `docs/evidence/sidebar-navigation/`.
 
+## Album grouping default update
+
+The owner requested that Albums not split by artist by default. Albums now groups by normalized title and edition, while an initially unchecked **Split by artist** option restores artist-specific release rows. The choice is stored per profile. Browsing preserves release identities and metadata, and saved artist-specific selections map into the combined album when the option is off. Default compilation playback follows disc/track order across artists. Missing album titles retain their existing release grouping.
+
+The `albumGrouping` production UI check exercises the default and optional grouping, editions, counts, legacy selection restoration, refresh, preference persistence, and unchanged metadata/release IDs. A generated compilation spanning two artists and two discs plays through production PCM to final EOF in displayed order. The existing sidebar test explicitly enables the optional split when testing individual releases. Update-specific packaged checks and screenshots are retained locally under Git-ignored `docs/evidence/album-grouping/`.
+
 ## Environments and commands
 
 | Environment | Build / execution | Result and limit |
