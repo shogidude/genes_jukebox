@@ -8,7 +8,7 @@ static const QSet<QString> numberFields = {
     "year",  "originalYear", "rating",     "favorite", "duration", "plays",
     "skips", "added",        "lastPlayed", "listened", "position", "track",
     "disc",  "rate",         "bits",       "bitrate"};
-static QString fieldExpr(QString field) {
+static QString fieldExpr(QString field, bool sorting = false) {
   if (field == "folder" || field == "filename")
     field = "path";
   if (field == "dateAdded")
@@ -22,7 +22,8 @@ static QString fieldExpr(QString field) {
   if (!textFields.contains(field) && !numberFields.contains(field))
     throw Error("Unknown rule field: " + field);
   return textFields.contains(field)
-             ? "gene_fold(json_extract(data,'$." + field + "'))"
+             ? (sorting ? "gene_sort(json_extract(data,'$."
+                        : "gene_fold(json_extract(data,'$.") + field + "'))"
              : "coalesce(json_extract(data,'$." + field + "'),0)";
 }
 Query searchQuery(const QString &s) {
@@ -189,7 +190,7 @@ Query ruleQuery(const QJsonObject &o, const Library &db, Id owner) {
     for (auto v : o["sort"].toArray()) {
       auto a = v.toObject();
       QString field = a["field"].toString();
-      clauses << fieldExpr(field) +
+      clauses << fieldExpr(field, true) +
                      (a["descending"].toBool() ? " DESC" : " ASC");
     }
     if (!clauses.isEmpty())

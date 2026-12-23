@@ -91,7 +91,7 @@ def main():
     legal=resources/'licenses';legal.mkdir(exist_ok=True)
     for name in ('LICENSE','THIRD_PARTY_NOTICES.md','README.md'):
         if (ROOT/name).exists():shutil.copy2(ROOT/name,resources/name)
-    for name in ('help.md','spotify-review.md','relinking.md','verification.md','cover-art.md','cd-ripping.md'):
+    for name in ('help.md','spotify-review.md','relinking.md','verification.md','cover-art.md','cd-ripping.md','now-playing-design.md','visualizers-design.md'):
         if (ROOT/'docs'/name).exists():
             shutil.copy2(ROOT/'docs'/name,resources/name)
             (resources/'docs').mkdir(exist_ok=True)

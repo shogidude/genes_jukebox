@@ -72,7 +72,7 @@ def main():
         native_output='blocked: no physical Linux audio device in this environment'
         desktop_env=dict(env);desktop_output=output/'desktop';desktop_output.mkdir()
         desktop_env['GENE_EVIDENCE_DIR']=str(desktop_output)
-        desktop_args=[binaries/'gene-ui-tests','windowAndKeyboard','scanReviewAndIntegrity','aboutAndPlaylistKeyboard','filterBenchmark']
+        desktop_args=[binaries/'gene-ui-tests','windowAndKeyboard','scanReviewAndIntegrity','aboutAndPlaylistKeyboard','filterBenchmark','alphabeticalSorting','consumingQueueAndInterruption','independentSourcesAndPlaylistReveal','unifiedFiltersMemoryAndLayouts','visualizerControlsAndPlayback']
         if system=='Darwin':
             desktop_env.update(QT_QPA_PLATFORM='cocoa',QT_WIDGETS_RHI='1',QT_LOGGING_RULES='qt.rhi.*=true')
             native=run([binaries/'gene-native-check'],timeout=90)
@@ -106,6 +106,9 @@ def main():
         for filename,digest in manifest['sourceFiles'].items():
             if hashlib.sha256((ROOT/filename).read_bytes()).hexdigest()!=digest:raise RuntimeError('Package source manifest differs: '+filename)
         report['sourceManifestMatchesCheckout']=True
+        report['nowPlaying']='Consuming duplicate occurrences, interruption/resume offsets, independent normal playlists, bulk add, edit/undo, saved queue priority, unified filters, browsing memory and exact-occurrence reveal passed. Native normal/narrow/large-text workflows included.'
+        report['visualizers']='Liquid Light Show, Midnight Neon Drive and Orbital Bloom render/palette/motion/audio-band checks passed; all six scenes retain Ambient independence. Native decoder/PCM plus controls, legacy/new presets, read-only profile, fullscreen shortcuts, narrow/large text and local EOF workflows passed. Frame costs and original rendered screenshots are retained.'
+        report['alphabeticalSorting']='Leading A/The ignored only when another word follows; table directions, smart playlists, browser groups/facets, saved names, stable occurrences and unchanged identities passed.'
         report['coverArtwork']='Storage/migration, conservative matching, throttle/retry/cancel/resume, image bounds, review/apply, local picker, undo and native dialog passed using a deterministic transport; no public API requests in this offline check.'
         report['cdRipping']='MP3/Vorbis round trips, tags, PCM timing, file safety, failures/retries, modeless UI, concurrent playback, worker crash/cancel/cleanup and native drive enumeration passed. Physical CD reads/eject/unplug remain unverified: no optical drive available.'
         report['archiveSHA256']=hashlib.sha256(archive.read_bytes()).hexdigest()

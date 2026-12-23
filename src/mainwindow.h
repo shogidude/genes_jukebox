@@ -27,6 +27,7 @@ public:
   void showCdRipper(QString worker = {}, QStringList arguments = {});
 
 protected:
+  bool event(QEvent *) override;
   bool eventFilter(QObject *, QEvent *) override;
   void closeEvent(QCloseEvent *) override;
   void dragEnterEvent(QDragEnterEvent *) override;
@@ -35,7 +36,16 @@ protected:
 private:
   Library &db;
   AudioEngine audio;
-  Queue queue;
+  Queue nowQueue, directQueue;
+  bool playingNow = true;
+  double directPosition = 0;
+  Id directPlaylist = 0;
+  QString directName = "Playlist", directVisit;
+  QJsonObject directSource;
+  Queue &activeQueue() { return playingNow ? nowQueue : directQueue; }
+  const Queue &activeQueue() const {
+    return playingNow ? nowQueue : directQueue;
+  }
   SourceBoundary boundary;
   QTreeWidget *sidebar, *browseGroups;
   QTableView *table;
@@ -45,7 +55,11 @@ private:
   QCheckBox *splitAlbumsByArtist;
   QListWidget *genres, *artists, *albums;
   QLineEdit *year, *folder;
-  QWidget *browser;
+  QWidget *browser, *artistFacet, *albumFacet, *libraryActions, *queueActions;
+  QLabel *activeFilters, *playbackSource;
+  QPushButton *addAll, *addSelected, *clearFilters, *fullAlbum, *returnSource,
+      *resumeQueue, *removeQueue, *clearQueue, *undoQueue, *queueUp, *queueDown;
+  QToolButton *undoAddition;
   QLabel *now, *clock, *status, *viewHeading;
   QToolButton *cover, *coverActivity;
   QMenu *coverMenu;
@@ -67,8 +81,6 @@ private:
   QPushButton *playButton;
   QDockWidget *draftDock;
   QTreeWidget *draft;
-  QDockWidget *queueDock;
-  DropList *queueList;
   QDialog *mini = nullptr;
   QPointer<Visualizer> visual;
   QTimer tickTimer, filterTimer, facetTimer;
@@ -83,6 +95,11 @@ private:
   QSet<QString> failedOccurrences;
   QString view = "Music", collection;
   QString browseValue;
+  QString indexedFolder;
+  QHash<QString, QJsonObject> browseStates;
+  bool restoringBrowse = false;
+  QSet<QString> completedOccurrences;
+  QHash<Id, int> queuedCounts;
   bool browseFiltered = false;
   Id playlistId = 0;
   QStringList selectedFacets;
@@ -109,7 +126,19 @@ private:
   void syncSidebarSelection();
   void refreshBrowseGroups();
   void clearViewFilters();
-  Query viewQuery() const;
+  Query viewQuery(bool includeGroup = true) const;
+  Query filteredQuery(bool includeGroup = true,
+                      bool includeFacets = true) const;
+  QJsonObject browseState(bool selections = true) const;
+  void rememberBrowse();
+  void applyBrowse(const QJsonObject &);
+  void navigate(QString destination, Id playlist = 0, QString detail = {});
+  void restoreBrowseSelection(const QJsonObject &);
+  void revealPlaying();
+  void returnToSource();
+  QStringList playlistRowKeys(Id) const;
+  void updateViewControls();
+  void updatePlaybackMarkers();
   void filter();
   void facets();
   QVector<Id> selected() const;
@@ -121,8 +150,21 @@ private:
   void addToPlaylists(bool add = true);
   void editSmart();
   void startQueue(int index, bool play = true, double position = 0);
+  void syncPlaybackPosition();
+  void switchSource(bool nowPlaying);
+  void addToNowPlaying(bool all, bool immediate = false, bool next = false);
+  void addQueueTracks(const QVector<Track> &, const QJsonObject &source,
+                      const QStringList &keys, bool immediate = false,
+                      bool next = false);
+  void editNowPlaying(const QString &operation, int destination = -1,
+                      QVector<int> rows = {});
+  void resumeNowPlaying();
+  void startDirect(const QVector<Id> &, Id playlist = 0, QString name = {},
+                   const QVector<Id> &sources = {});
+  void persistPlayback();
+  void restorePlayback(const QJsonObject &, bool startup = false);
   void rebuildPlan(bool play, double pos = 0, bool preserveVisit = true);
-  QJsonObject sessionState() const;
+  QJsonObject sessionState();
   void next(bool manual = true);
   void previous();
   void togglePlay();

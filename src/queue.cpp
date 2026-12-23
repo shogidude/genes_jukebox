@@ -15,17 +15,35 @@ void Queue::replace(const QVector<Track> &tracks) {
                           t};
   current = -1;
   order();
+  if (consuming)
+    normalize();
 }
 void Queue::remember() {
-  undos << state(true);
-  if (undos.size() > 30)
+  undos << Snapshot{entries, remaining, priority, current, mode, repeat};
+  qsizetype total = 0;
+  for (const auto &snapshot : undos)
+    total += snapshot.entries.size();
+  while (undos.size() > 1 && (undos.size() > 30 || total > 250000)) {
+    total -= undos.first().entries.size();
     undos.removeFirst();
+  }
 }
 void Queue::undo() {
-  if (!undos.isEmpty())
-    applyState(undos.takeLast());
+  if (undos.isEmpty())
+    return;
+  auto snapshot = undos.takeLast();
+  entries = snapshot.entries;
+  remaining = snapshot.remaining;
+  priority = snapshot.priority;
+  current = snapshot.current;
+  mode = snapshot.mode;
+  repeat = snapshot.repeat;
+  if (consuming)
+    normalize();
 }
 void Queue::append(const QVector<Track> &tracks, bool next) {
+  if (tracks.isEmpty())
+    return;
   remember();
   int at = next ? current + 1 : entries.size();
   QVector<QString> added;
@@ -42,6 +60,83 @@ void Queue::append(const QVector<Track> &tracks, bool next) {
     priority = added + priority;
   else if (mode == Shuffle::Random)
     priority += added;
+  if (consuming)
+    normalize();
+}
+void Queue::normalize() {
+  if (!consuming)
+    return;
+  mode = Shuffle::Off;
+  repeat = Repeat::Off;
+  current = entries.isEmpty() ? -1 : 0;
+  remaining.clear();
+  priority.clear();
+  for (int i = 1; i < entries.size(); ++i)
+    remaining << entries[i].occurrence;
+}
+void Queue::prepend(const QVector<Track> &tracks) {
+  if (tracks.isEmpty())
+    return;
+  remember();
+  int at = 0;
+  for (const auto &track : tracks)
+    entries.insert(at++,
+                   {QUuid::createUuid().toString(QUuid::WithoutBraces), track});
+  normalize();
+}
+void Queue::moveRows(QVector<int> rows, int destination) {
+  std::sort(rows.begin(), rows.end());
+  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+  if (rows.isEmpty())
+    return;
+  if (rows.first() <= current || rows.last() >= entries.size() ||
+      destination <= current || destination > entries.size())
+    throw Error("Move waiting entries below the current song.");
+  remember();
+  QVector<QueueEntry> moving;
+  int before = 0;
+  for (int row : rows) {
+    moving << entries[row];
+    if (row < destination)
+      ++before;
+  }
+  for (auto i = rows.crbegin(); i != rows.crend(); ++i)
+    entries.removeAt(*i);
+  destination -= before;
+  for (const auto &entry : moving)
+    entries.insert(destination++, entry);
+  if (consuming)
+    normalize();
+  else {
+    remaining.clear();
+    for (int i = current + 1; i < entries.size(); ++i)
+      remaining << entries[i].occurrence;
+    priority = remaining;
+  }
+}
+void Queue::clear() {
+  if (entries.isEmpty())
+    return;
+  remember();
+  entries.clear();
+  remaining.clear();
+  priority.clear();
+  current = -1;
+}
+void Queue::consume(const QString &occurrence) {
+  if (!consuming)
+    return;
+  const QString key =
+      occurrence; // The caller may reference an entry being removed.
+  // Finished entries are removed from manual undo snapshots as well.
+  for (int i = entries.size() - 1; i >= 0; --i)
+    if (entries[i].occurrence == key)
+      entries.removeAt(i);
+  for (auto &snapshot : undos)
+    for (int i = snapshot.entries.size() - 1; i >= 0; --i)
+      if (snapshot.entries[i].occurrence == key)
+        snapshot.entries.removeAt(i);
+  normalize();
 }
 void Queue::move(int from, int to) {
   if (from <= current || to <= current || from < 0 || to < 0 ||
@@ -55,16 +150,21 @@ void Queue::move(int from, int to) {
   priority = remaining;
 }
 void Queue::remove(const QVector<int> &positions) {
+  if (positions.isEmpty())
+    return;
   remember();
   auto sorted = positions;
   std::sort(sorted.begin(), sorted.end(), std::greater<int>());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
   for (int i : sorted) {
-    if (i <= current || i >= entries.size())
+    if (i < 0 || (!consuming && i <= current) || i >= entries.size())
       continue;
     remaining.removeAll(entries[i].occurrence);
     priority.removeAll(entries[i].occurrence);
     entries.removeAt(i);
   }
+  if (consuming)
+    normalize();
 }
 void Queue::clearUpcoming() {
   QVector<int> rows;
@@ -73,6 +173,10 @@ void Queue::clearUpcoming() {
   remove(rows);
 }
 void Queue::setMode(Shuffle s) {
+  if (consuming) {
+    normalize();
+    return;
+  }
   mode = s;
   order();
   if (current >= 0)
@@ -156,6 +260,14 @@ void Queue::start(int i) {
     current = -1;
     return;
   }
+  if (consuming) {
+    if (i > 0) {
+      remember();
+      entries.move(i, 0);
+    }
+    normalize();
+    return;
+  }
   current = i;
   priority.removeAll(entries[i].occurrence);
   if (mode == Shuffle::Off) {
@@ -166,6 +278,11 @@ void Queue::start(int i) {
     remaining.removeAll(entries[i].occurrence);
 }
 int Queue::advance(bool manual) {
+  if (consuming) {
+    if (!entries.isEmpty())
+      consume(entries.first().occurrence);
+    return current;
+  }
   if (entries.isEmpty())
     return current = -1;
   while (!priority.isEmpty()) {
@@ -195,6 +312,8 @@ int Queue::advance(bool manual) {
   return advance(manual);
 }
 int Queue::previous() {
+  if (consuming)
+    return current;
   if (entries.isEmpty())
     return -1;
   start(std::max(0, current - 1));
@@ -205,7 +324,13 @@ QJsonObject Queue::state(bool privateFiles) const {
   QSet<QString> allowed;
   for (auto e : entries)
     if (privateFiles || e.track.id > 0) {
-      a << QJsonObject{{"occurrence", e.occurrence}, {"track", e.track.json()}};
+      a << QJsonObject{{"occurrence", e.occurrence},
+                       {"track", privateFiles
+                                     ? e.track.json()
+                                     : QJsonObject{{"id", e.track.id}}},
+                       {"resume", e.resumePosition},
+                       {"source", e.source},
+                       {"sourceOccurrence", e.sourceOccurrence}};
       allowed.insert(e.occurrence);
     }
   QJsonArray rest;
@@ -224,18 +349,37 @@ QJsonObject Queue::state(bool privateFiles) const {
           {"priority", preferred},
           {"current", allowed.contains(selected) ? selected : QString()},
           {"mode", int(mode)},
-          {"repeat", int(repeat)}};
+          {"repeat", int(repeat)},
+          {"consuming", consuming}};
 }
 QJsonObject Queue::save(double position) const {
   auto o = state(false);
   QJsonArray a;
+  QJsonArray contexts;
+  QHash<QByteArray, int> contextIds;
   for (auto v : o["entries"].toArray()) {
     auto e = v.toObject();
     auto t = e["track"].toObject();
     e["track"] = QJsonObject{{"id", t["id"]}};
+    auto source = e["source"].toObject();
+    auto bytes = QJsonDocument(source).toJson(QJsonDocument::Compact);
+    if (!contextIds.contains(bytes)) {
+      contextIds[bytes] = contexts.size();
+      contexts << source;
+    }
+    e["source"] = contextIds[bytes];
+    if (e["resume"].toDouble() == 0)
+      e.remove("resume");
+    if (e["sourceOccurrence"].toString().isEmpty())
+      e.remove("sourceOccurrence");
     a << e;
   }
   o["entries"] = a;
+  if (consuming) {
+    o.remove("remaining");
+    o.remove("priority");
+  }
+  o["contexts"] = contexts;
   o["position"] = o["current"].toString().isEmpty() ? 0 : position;
   return o;
 }
@@ -243,8 +387,16 @@ void Queue::applyState(const QJsonObject &o) {
   entries.clear();
   for (auto v : o["entries"].toArray()) {
     auto e = v.toObject();
+    auto contexts = o["contexts"].toArray();
+    int contextIndex = e["source"].toInt(-1);
+    auto source = e["source"].isObject() ? e["source"].toObject()
+                  : contextIndex >= 0 && contextIndex < contexts.size()
+                      ? contexts[contextIndex].toObject()
+                      : QJsonObject{};
     entries << QueueEntry{e["occurrence"].toString(),
-                          Track::fromJson(e["track"].toObject())};
+                          Track::fromJson(e["track"].toObject()),
+                          std::max(0.0, e["resume"].toDouble()), source,
+                          e["sourceOccurrence"].toString()};
   }
   remaining.clear();
   for (auto v : o["remaining"].toArray())
@@ -258,11 +410,31 @@ void Queue::applyState(const QJsonObject &o) {
       current = i;
   mode = Shuffle(std::clamp(o["mode"].toInt(), 0, 6));
   repeat = Repeat(std::clamp(o["repeat"].toInt(), 0, 2));
+  if (consuming)
+    normalize();
 }
 void Queue::restore(const QJsonObject &o, const Library &db) {
   applyState(o);
-  for (auto &e : entries)
-    e.track = db.track(e.track.id);
+  auto selected = current >= 0 ? entries[current].occurrence : QString{};
+  QHash<Id, Track> tracks;
+  for (int i = entries.size() - 1; i >= 0; --i) {
+    try {
+      auto id = entries[i].track.id;
+      if (!tracks.contains(id))
+        tracks[id] = db.track(id);
+      entries[i].track = tracks[id];
+    } catch (const Error &) {
+      entries.removeAt(i);
+    }
+  }
+  current = -1;
+  for (int i = 0; i < entries.size(); ++i)
+    if (entries[i].occurrence == selected)
+      current = i;
+  if (consuming)
+    normalize();
+  if (current >= 0 && entries[current].occurrence == o["current"].toString())
+    entries[current].resumePosition = std::max(0.0, o["position"].toDouble());
   undos.clear();
 }
 QVector<Id> Queue::saveable() const {

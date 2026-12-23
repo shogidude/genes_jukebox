@@ -1,6 +1,83 @@
 # Verification record — 2026-12-22
 
+## New visualizer extension
+
+Plan: `visualizers-design.md`. Liquid Light Show, Midnight Neon Drive and Orbital
+Bloom join the three existing scenes. No new dependency or runtime request.
+
+| Behavior | Production verification |
+| --- | --- |
+| All six scenes ignore audio in Ambient | Core `ambientIndependent`, including deliberately different energy/band inputs |
+| New compositions, band/accent response, palettes, journeys, intensity and reduced motion | Core `visualSceneRendering`; original rendered PNGs and `visual-rendering.json` |
+| Bounded render size and frame cost | Production renderer benchmark at 1280×720; runtime quality reduction after consecutive slow frames |
+| PCM response, independent silence mode, EOF shutdown | UI `visualizerControlsAndPlayback` renders the real local decoder/callback while scenes run |
+| Saved favorites, legacy IDs, separate last configurations and read-only | Same UI test exercises save/load/reopen and read-only controls |
+| Fullscreen, F/H/Escape with control focus, narrow/enlarged text | Native Cocoa and Linux/Xvfb UI workflow; screenshots and bounds/font assertions |
+| Prior features and package integrity | All five suites, native desktop subset and relocated packaged smoke test |
+
+Evidence is under Git-ignored `docs/evidence/visualizers/`; `PROGRESS.md` records
+final results, fixes and limitations. Use the normal build/test/package commands
+and `GENE_PACKAGE_EVIDENCE_DIR=docs/evidence/visualizers/<platform>-package .tools/bin/python scripts/packaged_smoke.py`.
+The package includes this design/help and repeats the production visual tests.
+Rendering uses bounded procedural QPainter geometry with Qt/Metal composition on
+supported Macs and raster fallback on Linux. Physical secondary-monitor removal
+remains unverified when no second monitor is available; screen-list changes use
+live Qt screen objects. Existing physical Linux audio, CD and Spotify limitations
+are unchanged. No source audio, artwork, metadata or clock enters Ambient.
+
+## Now Playing and browsing extension
+
+The approved replacement behavior is in `now-playing-design.md`. Now Playing is
+an independently saved consuming queue; normal playlists play without filling it.
+The earlier album-playback paragraph below describes historical behavior and is
+superseded by this extension's explicit Play/Add All/Add Selected rules.
+
+| Behavior | Production checks |
+| --- | --- |
+| Duplicate occurrences, interrupted head and resume positions, consume once, grouped edits and Undo | Core `consumingQueuePersistence`; UI `consumingQueueAndInterruption`; real decoder/callback `queuedResumeOffsets` |
+| Independent normal playlists, quiet queue additions, source switching, paused startup priority | UI `independentSourcesAndPlaylistReveal`, `playFromDisplayedTrack` |
+| Exact playing occurrence selected and visible on navigation, including repeated and sorted rows; hidden-current filter clearing; no selection stealing during advance; switching/closing immediately after a decoder boundary | UI `independentSourcesAndPlaylistReveal` |
+| Unified album chooser, matching album/song filters, partial album/full album, remembered browsing, Return to source | UI `unifiedFiltersMemoryAndLayouts`, `sidebarNavigation`, `albumGrouping` |
+| Unavailable first/last/all files, history-pause consumption, older sessions | UI `unavailableQueueAndLegacySession`, `historyResumePauseAndTimer`, `oneTimePrivacy` |
+| 100,000-entry Add All includes offscreen rows despite a single selection; save/reopen/edit/undo/clear | UI `bulkQueuePersistence`; report `bulk-queue.json` |
+| Large saved values, atomic rollback, bounded reads, backup/restore and obsolete chunk cleanup | Core `largeSessionValues`; UI `backgroundCoverRestoreCancellation` restores the saved queue paused and clears old Undo |
+| Normal/narrow/enlarged desktop controls, drag and keyboard route, no clipped ancestors | Native `consumingQueueAndInterruption`, `unifiedFiltersMemoryAndLayouts`; inspected fictional screenshots |
+| Prior sorting, local playback, covers, CD ripping and private-file safety | All five existing suites, including `alphabeticalSorting`, format matrix and scan integrity checks |
+
+Verification commands are `./scripts/build.sh`, `./scripts/test.sh`,
+`.tools/bin/python scripts/package.py`, and
+`GENE_PACKAGE_EVIDENCE_DIR=docs/evidence/now-playing/<platform>-package .tools/bin/python scripts/packaged_smoke.py`.
+The packaged script repeats all suites and includes the new workflows in its native
+desktop pass. Raw logs, failed intermediate checks, fictional screenshots, bulk
+queue timings, 100,000-track search measurements, package reports and final
+integrity checks are retained under Git-ignored `docs/evidence/now-playing/`.
+`PROGRESS.md` records the completed run and any remaining limits.
+
+Large settings/sessions are stored atomically in bounded chunks when they exceed
+8 MiB; the existing 16 MiB SQLite value limit remains unchanged. No additional
+runtime dependency or automatic network request is introduced. The layout grows
+to its required height at enlarged text sizes; action buttons wrap horizontally.
+If a normal playlist is edited during playback, the playback snapshot continues;
+its prior revision's occurrence identifiers are not silently matched to new rows.
+
+Observed fixes include restoration of selection after search, avoiding redundant
+facet queries during global search, accepting queue drops, scoping conflicting
+playlist shortcuts, Cocoa button margins, and propagating enlarged layout minima.
+A boundary regression verifies source switching and closing before the UI timer catches up, preventing duplicate or stale resume entries. Stable library-row keys are cached so repeated large searches avoid rebuilding identifiers. A backup test used macOS's symlinked temporary path initially; the corrected test
+uses its canonical directory, retaining the safe-file restrictions. Existing
+Spotify, physical optical-drive/Linux-output and public distribution limits apply.
+
 This record separates production-code tests, actual native output, emulated Linux execution, and hardware checks that remain unavailable. All fixtures are original generated signals with fictional metadata. The owner separately authorized a read-only compatibility sample from their music folder; it is not part of the fixture set or package.
+
+## Alphabetical ordering
+
+The core and UI `alphabeticalSorting` regressions exercise the leading-article
+rule across text columns in both directions, smart-playlist rules, browser groups,
+facets, playlist/collection names, cover lookup lists and tied artist credits.
+They cover standalone A/The, case, Unicode whitespace, punctuation, repeated
+occurrences, numeric ordering, unchanged names/search matching and distinct album
+identities. The packaged smoke test also runs the UI regression on native Cocoa
+and Linux/Xvfb. Evidence is under `docs/evidence/alphabetical-sorting/`.
 
 ## Audio-CD ripping
 

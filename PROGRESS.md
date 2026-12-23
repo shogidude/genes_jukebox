@@ -2,6 +2,166 @@
 
 Implementation, runnable testing, fixes, and personal packaging are complete. Both delivered archives were extracted outside the checkout and verified. The original Apache LICENSE and supplied design were preserved. The owner subsequently authorized committing and pushing the current source to the configured repository. Binary release publication and hosted CI execution are outside this delivery.
 
+## Completed owner goal: three new visualizers
+
+The plan is `docs/visualizers-design.md`. Implemented **Liquid Light Show** (flowing
+color pools and droplets), **Midnight Neon Drive** (perspective road, terrain,
+horizon and stars), and **Orbital Bloom** (depth-sorted particles, glasslike ribbons,
+filaments and halos). Aurora, Kaleidoscope, Fireflies and existing favorite IDs
+remain available. Each scene supports palettes, Calm/Balanced/Dramatic or custom
+intensity, speed, color journeys and reduced motion. Reactive input is smoothed;
+speed changes preserve animation phase. Ambient uses only its own clock/seed.
+
+Controls wrap in a readable footer and follow enlarged text. F/double-click toggles
+fullscreen, H or the corner button toggles controls, and Escape returns to the
+window before closing it. Display selection follows live Qt screen objects.
+Favorites preserve every control, old favorites load, last settings are separate
+for the two modes, and read-only profiles do not save changes. Reactive windows
+close when local playback stops; Ambient continues in silence. All rendering is
+original procedural geometry using the existing Qt composition/raster paths.
+No new dependency, texture download, network request or capture source is added.
+
+All source checks pass after fixes: 16 core, 25 UI, 41 audio, 11 covers and 17
+CD-ripping cases. Mac's initially failing keyboard fixture was corrected and its
+full UI suite repeated successfully; Linux's full source run passes all five
+suites. Both final relocated packages repeat and pass all five suites with zero
+failures or skips. Native Cocoa and Linux/Xvfb desktop passes include 11 cases.
+Tests exercise actual decoder/PCM concurrently with each scene, natural EOF,
+Ambient during pause/seek, palette/energy/band/accent/time variation, reduced
+motion, presets/reopen/read-only, keyboard focus and narrow/enlarged controls.
+
+Final 1280×720 render p95, in Liquid/Drive/Bloom order: Mac 22.424 / 6.070 / 19.500 ms;
+emulated Linux 38.057 / 7.700 / 31.327 ms. The window lowers render resolution after
+sustained slow frames. Packaged Linux native reactive samples used width 960 with
+23.880 / 8.503 / 23.253 ms render costs. Frame size, particle/path counts and input
+buffers are bounded. The existing 100k-track desktop search benchmark remains
+below 100 ms p95: Mac 62.555 ms and Linux 66.571 ms.
+
+Final original frames, alternate palettes and native normal/narrow/enlarged layouts
+were inspected. The immediate fullscreen snapshots captured a pending footer
+layout; repeating the packaged UI workflow with `-keydelay 150` verified settled
+full-canvas output on Mac and within Xvfb's client window. These additional passed
+checks and screenshots are under `mac-desktop-settled/` and `linux-desktop-settled/`.
+Xvfb has no desktop window manager, so physical Linux fullscreen placement/display
+switching is not claimed. Physical secondary-monitor removal remains unverified.
+
+The actual Mac DMG was verified, copied to an isolated Applications folder, ejected,
+launched and reopened. Native CoreAudio passed 17 baseline variants with zero
+underruns; both bundles passed 30 decoder variants/seeks, offline checks with zero
+internet attempts and dependency/license audits. Final archives match stages and
+successful reports; source manifests/archive match the checkout. `dist/SHA256SUMS`
+is refreshed. Both packages include the new guide and updated offline help.
+
+Fixed a compile-time screen-name shadow, tight combo/checkbox sizing and Cocoa
+stylesheet font propagation. Native/offscreen shortcut fixtures now reactivate
+and verify focus after saving a favorite. A copied integrity checker initially
+referenced the previous goal's reports; corrected paths passed without changing
+artifacts. Earlier failure logs and final passing evidence are retained under
+Git-ignored `docs/evidence/visualizers/`, with `delivery-summary.json`, rendering/UI
+measurements, `visual-review.json` and repeatable `verify-integrity.py`.
+
+Commands: `./scripts/build.sh`, `./scripts/test.sh`, `.tools/bin/python scripts/package.py`,
+and `GENE_PACKAGE_EVIDENCE_DIR=docs/evidence/visualizers/<platform>-package .tools/bin/python scripts/packaged_smoke.py`.
+Mac's affected source UI rerun used `.tools/bin/ctest --test-dir build -R '^ui$' --output-on-failure`.
+Use View → Music Responsive Visualizer during playback, or View → Ambient Visualizer.
+Launch Mac: `open 'dist/personal-darwin-arm64/Gene’s Jukebox.app'`, or install
+`dist/GenesJukebox-0.1.0-darwin-arm64-personal.dmg`. Linux launch:
+`./dist/personal-linux-x86_64/genes-jukebox` (Ubuntu 24.04 x86-64, X11/XWayland).
+
+No new implementation blocker remains. Existing physical Linux audio/CD checks,
+Spotify prerequisites, ad-hoc signing and public-distribution limits remain.
+No owner music/profile or live provider was accessed. Prior uncommitted work is
+preserved. This update is local: no commit, push or publication.
+
+## Completed owner goal: Now Playing and browsing
+
+The approved plan and behavior are in `docs/now-playing-design.md`. Implemented
+independent consuming Now Playing and normal-playlist sources, duplicate occurrence
+identities, interrupted-track resume positions, Add All/Selected, grouped drag and
+keyboard edits, remove/clear/Undo, and saved-queue startup priority. Completed
+entries are consumed without becoming undoable. Source labels, return-to-source,
+per-view browsing memory, unified album filters and exact-current-occurrence
+selection/scroll are integrated. Entering the playing playlist reveals its song;
+ordinary playback advancement does not steal selection or scroll. Large sessions
+use atomic bounded chunks without weakening SQLite's per-value limit.
+
+All five source and final packaged suites pass on Mac and emulated Linux: 15 core,
+24 UI, 41 audio, 11 covers and 17 CD-ripping checks, with no failures or skips in
+the final runs. After the last test-fixture correction, the affected full UI suite
+was repeated on both source builds. Native packaged Cocoa and Linux/Xvfb workflows
+pass all 10 cases, including queue edits, exact repeated-occurrence reveal and
+normal/narrow/enlarged layouts. The final fictional screenshots were inspected;
+controls wrap, tables remain usable, and long row/sidebar text elides or scrolls.
+A 100,000-entry queue was added, saved, reopened paused, edited, undone and cleared.
+Packaged desktop search p95: Mac 63.879 ms; Linux 70.679 ms (target below 100 ms).
+
+The actual rebuilt Mac DMG was verified, installed into an isolated Applications
+folder, ejected, launched and reopened. CoreAudio passed 17 codec/container variants
+with zero underruns. Both relocated packages passed 30 decoder variants and seeking,
+all existing cover/CD checks, dependency/license audits and denied-internet checks
+with zero attempts. Archives match staged files and successful verification reports;
+source manifests and the source archive match the checkout. `dist/SHA256SUMS` is
+refreshed. The new behavior guide is included in both bundles.
+
+Verification fixed global-search work, selection restoration, queue drop acceptance,
+shortcut conflicts, Cocoa margins and ancestor clipping at large text sizes. A
+regression reproduced and fixed source switching/closing between a decoder boundary
+and the UI timer update, avoiding duplicate or stale resume entries. Cached row
+identifiers restored the unchanged search performance criterion. Timestamp-preserving
+Linux copies caused stale objects; clean rebuilds and explicit timestamp refresh
+resolved them. Backup fixtures use canonical temporary paths. The X11 keyboard test
+now activates its window and confirms focus before sending shortcuts. Failed logs,
+initial package attempts and final passing evidence are retained separately.
+
+Commands: `./scripts/build.sh`, `./scripts/test.sh`, `.tools/bin/python scripts/package.py`,
+and `GENE_PACKAGE_EVIDENCE_DIR=docs/evidence/now-playing/<platform>-package .tools/bin/python scripts/packaged_smoke.py`.
+Final source logs: `mac-source/tests-final-fixes.log` and
+`linux-source/tests-final-fixes.log`, followed by `ui-focus-final.log` in each folder.
+Final package reports, screenshots, benchmark/bulk-queue measurements, visual review,
+integrity checks and delivery summaries are under Git-ignored
+`docs/evidence/now-playing/`. Repeat artifact checks with
+`.tools/bin/python docs/evidence/now-playing/verify-integrity.py`.
+
+Launch on this Mac: `open 'dist/personal-darwin-arm64/Gene’s Jukebox.app'`.
+Install using `dist/GenesJukebox-0.1.0-darwin-arm64-personal.dmg`.
+Linux launch: `./dist/personal-linux-x86_64/genes-jukebox` on Ubuntu 24.04 x86-64
+with an X11/XWayland desktop; its relocatable archive is also under `dist/`.
+No new implementation blocker remains. Physical Linux audio and optical-drive
+reads/eject/unplug remain unverified; Linux ran under emulation/Xvfb. Existing
+Spotify prerequisites and personal ad-hoc signing/public-distribution limits remain.
+No owner music/profile or live provider was accessed. Prior alphabetical sorting
+is preserved. This update is local: no commit, push or publication.
+
+## Completed owner request: alphabetical sorting
+
+Added a shared sorting key that ignores one leading A/The when another word
+follows, case-insensitively. Standalone articles retain their place. Track columns,
+smart playlists, album/artist browsers and facets, named playlists/collections,
+sessions/presets and cover lookup lists use it. Search normalization and identity
+grouping retain the original text; track numbers and intentional playlist order
+are preserved. No rescan or schema migration is needed.
+
+Both source and final packaged runs pass all five suites: 13 core, 19 UI, 40 audio,
+11 cover and 17 CD-ripping checks, with no failures or skipped cases. The new core
+and UI regressions cover both directions, Unicode whitespace, standalone articles,
+other prefixes, repeated playlist occurrences, numeric order, original names and
+search matching, and distinct Apple/The Apple album groups. Native Cocoa and
+Linux/Xvfb packaged UI runs include the new sorting workflow; their screenshots
+were inspected. One test setup initially expected last-session restoration while
+startup was still Music; it now explicitly selects Last local session.
+
+The rebuilt Mac DMG was installed into an isolated Applications folder, ejected,
+launched and reopened. Both relocated packages passed offline/dependency audits
+and existing playback checks. Archives, stages, source manifests, source archive,
+DMG verification report and refreshed checksums agree. Commands were
+`./scripts/build.sh`, `./scripts/test.sh`, `.tools/bin/python scripts/package.py`
+and `GENE_PACKAGE_EVIDENCE_DIR=... .tools/bin/python scripts/packaged_smoke.py` on
+both platforms. Evidence, failure/success logs, screenshots, repeatable integrity
+checks and delivery summaries are under Git-ignored
+`docs/evidence/alphabetical-sorting/`. No owner music/profile or live service was
+accessed. No new blockers; existing physical hardware/Spotify/distribution limits
+remain. This update is local and uncommitted.
+
 ## Completed owner goal: audio-CD ripping
 
 Implemented File → Rip Audio CD with a modeless window, native Mac/Linux optical

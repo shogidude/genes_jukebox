@@ -81,6 +81,17 @@ Library::Library(const QString &p, bool create, bool ro)
         sqlite3_result_text(c, s.constData(), s.size(), SQLITE_TRANSIENT);
       },
       nullptr, nullptr, nullptr);
+  sqlite3_create_function_v2(
+      db, "gene_sort", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS,
+      nullptr,
+      [](sqlite3_context *c, int, sqlite3_value **v) {
+        auto s =
+            alphabeticalKey(QString::fromUtf8(reinterpret_cast<const char *>(
+                                sqlite3_value_text(v[0]))))
+                .toUtf8();
+        sqlite3_result_text(c, s.constData(), s.size(), SQLITE_TRANSIENT);
+      },
+      nullptr, nullptr, nullptr);
   sql("PRAGMA foreign_keys=ON");
   if (!readonly) {
     sql("PRAGMA journal_mode=WAL");
@@ -486,7 +497,7 @@ Playlist Library::playlist(Id id) const {
 }
 QVector<Playlist> Library::playlists() const {
   QVector<Playlist> v;
-  for (auto r : sql("SELECT id FROM playlists ORDER BY name COLLATE NOCASE,id"))
+  for (auto r : sql("SELECT id FROM playlists ORDER BY gene_sort(name),id"))
     v << playlist(r[0].toLongLong());
   return v;
 }
@@ -654,33 +665,109 @@ Id Library::restoreVersion(Id id, int version, bool copy) {
   editPlaylist(p);
   return p.id;
 }
+// Large playback lists use bounded chunks in the existing settings table. The
+// pointer and all chunks change in one savepoint, including inside a
+// transaction.
+QByteArray Library::readLargeJson(const QVariant &stored) const {
+  auto bytes = stored.toByteArray();
+  if (!bytes.startsWith('{'))
+    return bytes;
+  auto manifest = QJsonDocument::fromJson(bytes).object();
+  if (!manifest.contains("_geneLargeValue"))
+    return bytes;
+  const int count = manifest["parts"].toInt();
+  const qint64 length = manifest["bytes"].toInteger();
+  if (count < 1 || count > 256 || length < 1 || length > 256 * 1024 * 1024)
+    throw Error("Saved value exceeds the supported size.");
+  QString prefix = "largeValue/" + manifest["_geneLargeValue"].toString() + "/";
+  QByteArray result;
+  result.reserve(length);
+  for (int i = 0; i < count; ++i) {
+    auto rows = sql("SELECT value FROM settings WHERE key=?",
+                    {prefix + QString::number(i)});
+    if (rows.size() != 1)
+      throw Error("Saved playback data is incomplete.");
+    auto part = rows[0][0].toByteArray();
+    if (part.size() > 1024 * 1024 || result.size() + part.size() > length)
+      throw Error("Saved playback data is damaged.");
+    result += part;
+  }
+  if (result.size() != length)
+    throw Error("Saved playback data is incomplete.");
+  return result;
+}
+QByteArray Library::writeLargeJson(const QByteArray &bytes,
+                                   const QVariant &previous) {
+  if (bytes.size() > 256 * 1024 * 1024)
+    throw Error("Playback session is too large to save.");
+  auto old = QJsonDocument::fromJson(previous.toByteArray()).object();
+  if (old.contains("_geneLargeValue")) {
+    auto prefix = "largeValue/" + old["_geneLargeValue"].toString() + "/";
+    sql("DELETE FROM settings WHERE substr(key,1,length(?))=?",
+        {prefix, prefix});
+  }
+  if (bytes.size() <= 8 * 1024 * 1024)
+    return bytes;
+  auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  int count = 0;
+  for (qsizetype at = 0; at < bytes.size(); at += 1024 * 1024)
+    sql("INSERT INTO settings(key,value) VALUES(?,?)",
+        {"largeValue/" + token + "/" + QString::number(count++),
+         bytes.mid(at, 1024 * 1024)});
+  return QJsonDocument(QJsonObject{{"_geneLargeValue", token},
+                                   {"parts", count},
+                                   {"bytes", qint64(bytes.size())}})
+      .toJson(QJsonDocument::Compact);
+}
 QJsonValue Library::setting(const QString &key,
                             const QJsonValue &fallback) const {
   auto r = sql("SELECT value FROM settings WHERE key=?", {key});
   if (r.isEmpty())
     return fallback;
-  auto a = QJsonDocument::fromJson(r[0][0].toByteArray()).array();
+  auto a = QJsonDocument::fromJson(readLargeJson(r[0][0])).array();
   return a.isEmpty() ? fallback : a.at(0);
 }
 void Library::setSetting(const QString &key, const QJsonValue &v) {
   if (readonly)
     return;
-  sql("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
-      "SET value=excluded.value",
-      {key, QString::fromUtf8(
-                QJsonDocument(QJsonArray{v}).toJson(QJsonDocument::Compact))});
+  sql("SAVEPOINT gene_setting");
+  try {
+    auto old = sql("SELECT value FROM settings WHERE key=?", {key});
+    auto value = writeLargeJson(
+        QJsonDocument(QJsonArray{v}).toJson(QJsonDocument::Compact),
+        old.isEmpty() ? QVariant() : old[0][0]);
+    sql("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO "
+        "UPDATE SET value=excluded.value",
+        {key, value});
+    sql("RELEASE gene_setting");
+  } catch (...) {
+    sql("ROLLBACK TO gene_setting");
+    sql("RELEASE gene_setting");
+    throw;
+  }
 }
 void Library::saveSession(QString name, const QJsonObject &o) {
   if (name.trimmed().isEmpty())
     throw Error("Session name required.");
-  sql("INSERT INTO sessions(name,data) VALUES(?,?) ON CONFLICT(name) DO UPDATE "
-      "SET data=excluded.data",
-      {name, QString::fromUtf8(json(o))});
+  sql("SAVEPOINT gene_session");
+  try {
+    auto old = sql("SELECT data FROM sessions WHERE name=?", {name});
+    auto value =
+        writeLargeJson(json(o), old.isEmpty() ? QVariant() : old[0][0]);
+    sql("INSERT INTO sessions(name,data) VALUES(?,?) ON CONFLICT(name) DO "
+        "UPDATE SET data=excluded.data",
+        {name, value});
+    sql("RELEASE gene_session");
+  } catch (...) {
+    sql("ROLLBACK TO gene_session");
+    sql("RELEASE gene_session");
+    throw;
+  }
 }
 QMap<QString, QJsonObject> Library::sessions() const {
   QMap<QString, QJsonObject> m;
   for (auto r : sql("SELECT name,data FROM sessions ORDER BY name"))
-    m[r[0].toString()] = object(r[1]);
+    m[r[0].toString()] = QJsonDocument::fromJson(readLargeJson(r[1])).object();
   return m;
 }
 void Library::recordVisit(const QString &visit, Id id, double seconds,
@@ -777,9 +864,9 @@ public:
   void open(bool readonly = false) {
     sqlite3 *handle = nullptr;
     int flags = readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
-    int result = sqlite3_open_v2(QFile::encodeName(file()).constData(), &handle,
-                                flags | SQLITE_OPEN_FULLMUTEX |
-                                    SQLITE_OPEN_NOFOLLOW, nullptr);
+    int result = sqlite3_open_v2(
+        QFile::encodeName(file()).constData(), &handle,
+        flags | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nullptr);
     database.reset(handle);
     if (result != SQLITE_OK)
       throw Error(QString("Cannot open backup storage: %1")
@@ -793,7 +880,8 @@ public:
       configure("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
   }
   void configure(const char *sql) {
-    if (sqlite3_exec(database.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+    if (sqlite3_exec(database.get(), sql, nullptr, nullptr, nullptr) !=
+        SQLITE_OK)
       throw Error(QString("Cannot prepare backup storage: %1")
                       .arg(QString::fromUtf8(sqlite3_errmsg(database.get()))));
   }
@@ -824,18 +912,21 @@ std::unique_ptr<DiskSnapshot> readSnapshot(const QString &file) {
   QByteArray buffer(65536, 0);
   quint64 offset = 0;
   while (offset < identity.size) {
-    auto n = safe.read(buffer.data(),
-                      std::min<quint64>(buffer.size(), identity.size - offset));
+    auto n =
+        safe.read(buffer.data(),
+                  std::min<quint64>(buffer.size(), identity.size - offset));
     if (n <= 0)
       throw Error("Cannot read the complete backup.");
     if (out.write(buffer.constData(), n) != n)
-      throw Error("Cannot copy backup for verification. Check free disk space.");
+      throw Error(
+          "Cannot copy backup for verification. Check free disk space.");
     offset += n;
   }
   if (safe.identity() != identity)
     throw Error("Backup changed while being verified.");
   if (!out.flush())
-    throw Error("Cannot finish backup verification copy. Check free disk space.");
+    throw Error(
+        "Cannot finish backup verification copy. Check free disk space.");
   out.close();
   // Require a standalone rollback-format database before SQLite opens it, so
   // untrusted backups can never cause adjacent WAL/journal files to be read.
@@ -910,8 +1001,8 @@ void Library::backup(const QString &destination) const {
   SafeFile temporary(snapshot.directory.path(), {}, true);
   // The temporary snapshot is on the destination filesystem. Publish it only
   // once complete, with no overwrite and no symlink-following window.
-  if (::linkat(temporary.fd(), "snapshot.sqlite", parent.fd(),
-               name.constData(), 0))
+  if (::linkat(temporary.fd(), "snapshot.sqlite", parent.fd(), name.constData(),
+               0))
     throw Error("Cannot publish backup. Choose a new file and check free disk "
                 "space and folder permissions; original database retained.");
   if (::fsync(parent.fd()))

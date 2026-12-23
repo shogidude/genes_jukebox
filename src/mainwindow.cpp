@@ -4,6 +4,7 @@
 #include "coverdialog.h"
 #include "rules.h"
 #include "visualizer.h"
+#include "wraplayout.h"
 #include <QtConcurrent>
 #include <cmath>
 namespace gene {
@@ -16,6 +17,7 @@ const QString albumBrowseGroup =
 }
 MainWindow::MainWindow(Library &d, bool test, CoverHttp::Transport transport)
     : db(d), audio(test), coverTransport(std::move(transport)) {
+  nowQueue.consuming = true;
   setObjectName("GeneMainWindow");
   setWindowTitle("Gene’s Jukebox");
   resize(1280, 800);
@@ -36,7 +38,7 @@ MainWindow::MainWindow(Library &d, bool test, CoverHttp::Transport transport)
     browseValue = db.setting("lastBrowseValue").toString();
     browseFiltered = db.setting("lastBrowseFiltered", false).toBool();
     if (view == "Folder")
-      folder->setText(db.setting("lastFolder").toString());
+      indexedFolder = db.setting("lastFolder").toString();
     if (playlistId) {
       try {
         db.playlist(playlistId);
@@ -109,20 +111,25 @@ MainWindow::MainWindow(Library &d, bool test, CoverHttp::Transport transport)
       runAnalysis();
     });
   });
-  auto session = db.setting("automaticSession").toObject();
-  if (!session.isEmpty()) {
-    try {
-      queue.restore(session, db);
-      restoredPosition = session["position"].toDouble();
-      if (queue.current >= 0)
-        rebuildPlan(false, restoredPosition);
-      if (session.contains("visit") && !plan.isEmpty())
-        visits[0] = session["visit"].toString();
-      refreshQueue();
-    } catch (const std::exception &e) {
-      status->setText(e.what());
+  if (db.setting("startup").toString() == "Last local session") {
+    auto states = db.setting("browseStates").toObject();
+    for (auto it = states.begin(); it != states.end(); ++it)
+      browseStates[it.key()] = it.value().toObject();
+    if (browseStates.contains(viewKey())) {
+      auto saved = browseStates[viewKey()];
+      applyBrowse(saved);
+      filter();
+      restoreBrowseSelection(saved);
     }
   }
+  auto session = db.setting("automaticSession").toObject();
+  try {
+    if (!session.isEmpty())
+      restorePlayback(session, true);
+  } catch (const std::exception &e) {
+    status->setText(e.what());
+  }
+  refreshQueue();
   connect(&tickTimer, &QTimer::timeout, this, &MainWindow::tick);
   tickTimer.start(50);
   facetTimer.setSingleShot(true);
@@ -194,6 +201,10 @@ void MainWindow::buildUi() {
   now->setObjectName("nowPlaying");
   now->setTextInteractionFlags(Qt::TextSelectableByMouse);
   playing->addWidget(now);
+  playbackSource = new QLabel("Now Playing · empty");
+  playbackSource->setObjectName("playbackSource");
+  playbackSource->setWordWrap(true);
+  playing->addWidget(playbackSource);
   auto *timeline = new QHBoxLayout;
   playing->addLayout(timeline);
   clock = new QLabel("0:00 / 0:00");
@@ -231,13 +242,22 @@ void MainWindow::buildUi() {
   repeat->addItems({"Repeat off", "Repeat one", "Repeat all"});
   controls->addWidget(repeat);
   connect(shuffle, &QComboBox::currentIndexChanged, this, [this](int n) {
-    queue.setMode(Shuffle(n));
-    if (queue.current >= 0)
+    if (playingNow)
+      return;
+    activeQueue().setMode(Shuffle(n));
+    if (directPlaylist)
+      db.setSetting("playlistShuffle/" + QString::number(directPlaylist), n);
+    if (activeQueue().current >= 0)
       rebuildPlan(audio.playing(), audio.position());
     refreshQueue();
   });
-  connect(repeat, &QComboBox::currentIndexChanged, this,
-          [this](int n) { queue.repeat = Repeat(n); });
+  connect(repeat, &QComboBox::currentIndexChanged, this, [this](int n) {
+    if (playingNow)
+      return;
+    activeQueue().repeat = Repeat(n);
+    if (directPlaylist)
+      db.setSetting("playlistRepeat/" + QString::number(directPlaylist), n);
+  });
   controls->addStretch();
   scope = new QComboBox;
   scope->addItems({"Entire library", "Current view"});
@@ -288,33 +308,56 @@ void MainWindow::buildUi() {
   rightLayout->setContentsMargins(0, 0, 0, 0);
   split->addWidget(right);
   split->setStretchFactor(1, 1);
-  auto *emptyActions = new QHBoxLayout;
-  rightLayout->addLayout(emptyActions);
-  auto *scan = new QPushButton("Scan Selected Folders…");
-  scan->setObjectName("scanFolders");
-  auto *open = new QPushButton("Open for Playback…");
+  libraryActions = new QWidget;
+  libraryActions->setObjectName("libraryQueueActions");
+  auto *emptyActions = new WrapLayout(libraryActions);
+  rightLayout->addWidget(libraryActions);
+  addAll = new QPushButton("Add All to Now Playing (0)");
+  addAll->setObjectName("addAllNowPlaying");
+  addSelected = new QPushButton("Add Selected to Now Playing (0)");
+  addSelected->setObjectName("addSelectedNowPlaying");
+  addSelected->setToolTip(
+      "Select one or more songs first. Adds selected rows in displayed order.");
   auto *newList = new QPushButton("+ Playlist");
-  emptyActions->addWidget(scan);
-  emptyActions->addWidget(open);
-  emptyActions->addStretch();
+  emptyActions->addWidget(addAll);
+  emptyActions->addWidget(addSelected);
   emptyActions->addWidget(newList);
-  connect(scan, &QPushButton::clicked, this, [this] {
-    guarded([&] {
-      if (Dialogs::scan(this, db)) {
-        refresh();
-        scheduleAnalysis();
-      }
-    });
-  });
-  connect(open, &QPushButton::clicked, this, [this] {
-    auto path = QFileDialog::getOpenFileName(
-        this, "Open once for playback (not added to library)", {},
-        "Audio files (*);;All files (*)");
-    if (!path.isEmpty())
-      guarded([&] { openOnce(path); });
-  });
+  connect(addAll, &QPushButton::clicked, this,
+          [this] { guarded([&] { addToNowPlaying(true); }); });
+  connect(addSelected, &QPushButton::clicked, this,
+          [this] { guarded([&] { addToNowPlaying(false); }); });
   connect(newList, &QPushButton::clicked, this,
           [this] { guarded([&] { newPlaylist(); }); });
+  auto resumePlaylist = new QPushButton("Resume Playlist");
+  resumePlaylist->setObjectName("resumePlaylist");
+  emptyActions->addWidget(resumePlaylist);
+  connect(resumePlaylist, &QPushButton::clicked, this,
+          [this] { actions["Resume Playlist"]->trigger(); });
+  queueActions = new QWidget;
+  queueActions->setObjectName("nowPlayingActions");
+  auto *queueButtons = new WrapLayout(queueActions);
+  rightLayout->addWidget(queueActions);
+  auto button = [&](QString text, QString name,
+                    const std::function<void()> &fn) {
+    auto *b = new QPushButton(text);
+    b->setObjectName(name);
+    queueButtons->addWidget(b);
+    connect(b, &QPushButton::clicked, this, [this, fn] { guarded(fn); });
+    return b;
+  };
+  resumeQueue = button("Resume Now Playing", "resumeNowPlaying",
+                       [this] { resumeNowPlaying(); });
+  removeQueue = button("Remove Selected", "removeNowPlaying",
+                       [this] { editNowPlaying("remove"); });
+  clearQueue = button("Clear Queue", "clearNowPlaying",
+                      [this] { editNowPlaying("clear"); });
+  queueUp =
+      button("Move Up", "moveNowPlayingUp", [this] { editNowPlaying("up"); });
+  queueDown = button("Move Down", "moveNowPlayingDown",
+                     [this] { editNowPlaying("down"); });
+  undoQueue =
+      button("Undo", "undoNowPlaying", [this] { editNowPlaying("undo"); });
+  queueActions->hide();
   viewHeading = new QLabel;
   viewHeading->setObjectName("viewHeading");
   viewHeading->setWordWrap(true);
@@ -344,9 +387,6 @@ void MainWindow::buildUi() {
           } else
             db.setSetting("albumArtistSelection", browseValue);
         }
-        clearViewFilters();
-        refreshBrowseGroups();
-        facets();
         filter();
       }
     });
@@ -357,8 +397,14 @@ void MainWindow::buildUi() {
   auto *columns = new QHBoxLayout;
   bl->addLayout(columns);
   auto makeFacet = [&](QString label) {
-    auto *v = new QVBoxLayout;
-    columns->addLayout(v);
+    auto *facet = new QWidget;
+    auto *v = new QVBoxLayout(facet);
+    v->setContentsMargins(0, 0, 0, 0);
+    columns->addWidget(facet);
+    if (label == "Artist")
+      artistFacet = facet;
+    if (label == "Album")
+      albumFacet = facet;
     v->addWidget(new QLabel(label));
     auto *w = new QListWidget;
     w->setAccessibleName(label + " filter");
@@ -380,10 +426,44 @@ void MainWindow::buildUi() {
   extras->addWidget(year);
   extras->addWidget(folder);
   rightLayout->addWidget(browser);
+  auto *filterActions = new QWidget;
+  filterActions->setObjectName("filterActions");
+  auto *filterRow = new QHBoxLayout(filterActions);
+  filterRow->setContentsMargins(0, 0, 0, 0);
+  activeFilters = new QLabel;
+  activeFilters->setObjectName("activeFilters");
+  activeFilters->setWordWrap(true);
+  clearFilters = new QPushButton("Clear filters");
+  clearFilters->setObjectName("clearFilters");
+  fullAlbum = new QPushButton("Show full album");
+  fullAlbum->setObjectName("showFullAlbum");
+  fullAlbum->hide();
+  returnSource = new QPushButton("Return to source");
+  returnSource->setObjectName("returnToSource");
+  filterRow->addWidget(activeFilters, 1);
+  filterRow->addWidget(clearFilters);
+  filterRow->addWidget(fullAlbum);
+  filterRow->addWidget(returnSource);
+  rightLayout->addWidget(filterActions);
+  connect(clearFilters, &QPushButton::clicked, this, [this] {
+    guarded([&] {
+      clearViewFilters();
+      browseFiltered = false;
+      browseValue.clear();
+      filter();
+    });
+  });
+  connect(fullAlbum, &QPushButton::clicked, this, [this] {
+    guarded([&] {
+      clearViewFilters();
+      filter();
+    });
+  });
+  connect(returnSource, &QPushButton::clicked, this,
+          [this] { guarded([&] { returnToSource(); }); });
   for (auto *w : {genres, artists, albums})
     connect(w, &QListWidget::currentTextChanged, this, [this] {
       if (!updating) {
-        facetTimer.start(0);
         filterTimer.start();
       }
     });
@@ -409,8 +489,6 @@ void MainWindow::buildUi() {
             guarded([&] {
               browseFiltered = item->data(0, Qt::UserRole).isValid();
               browseValue = item->data(0, Qt::UserRole).toString();
-              clearViewFilters();
-              facets();
               filter();
             });
           });
@@ -445,16 +523,24 @@ void MainWindow::buildUi() {
   trackBrowser->setSizes({270, 800});
   rightLayout->addWidget(trackBrowser, 1);
   connect(table, &QTableView::doubleClicked, this,
-          [this] { guarded([&] { playSelection(); }); });
+          [this](const QModelIndex &index) {
+            table->selectRow(index.row());
+            guarded([&] { playSelection(); });
+          });
   connect(table->horizontalHeader(), &QHeaderView::sectionClicked, this,
           [this](int col) {
+            if (view == "Now Playing")
+              return;
             sortOrder = sortColumn == col && sortOrder == Qt::AscendingOrder
                             ? Qt::DescendingOrder
                             : Qt::AscendingOrder;
             sortColumn = col;
+            auto selectedState = browseState();
             model->sort(col, sortOrder);
+            restoreBrowseSelection(selectedState);
             table->horizontalHeader()->setSortIndicator(col, sortOrder);
             table->horizontalHeader()->setSortIndicatorShown(true);
+            updatePlaybackMarkers();
           });
   connect(table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
           [this] {
@@ -472,6 +558,7 @@ void MainWindow::buildUi() {
                                   .arg(ids.size())
                                   .arg(timeText(duration)));
             updateCover();
+            updateViewControls();
           });
   cover = new QToolButton;
   cover->setObjectName("albumCoverButton");
@@ -534,6 +621,7 @@ void MainWindow::buildUi() {
   layout->addLayout(bottom);
   bottom->addWidget(cover);
   status = new QLabel("Your library is empty. Choose folders to get started.");
+  status->setObjectName("libraryStatus");
   status->setWordWrap(true);
   bottom->addWidget(status, 1);
   coverActivity = new QToolButton;
@@ -543,12 +631,21 @@ void MainWindow::buildUi() {
   bottom->addWidget(coverActivity);
   connect(coverActivity, &QToolButton::clicked, this,
           [this] { guarded([&] { showBackgroundCovers(); }); });
-  auto *q = new QPushButton("Up Next");
+  auto *q = new QPushButton("Now Playing");
+  q->setObjectName("showNowPlaying");
+  undoAddition = new QToolButton;
+  undoAddition->setText("Undo queue");
+  undoAddition->setToolTip("Undo the last manual queue edit.");
+  undoAddition->setObjectName("undoQueueAddition");
+  undoAddition->hide();
+  bottom->addWidget(undoAddition);
+  connect(undoAddition, &QToolButton::clicked, this,
+          [this] { guarded([&] { editNowPlaying("undo"); }); });
   auto *v = new QPushButton("Visualize");
   bottom->addWidget(q);
   bottom->addWidget(v);
   connect(q, &QPushButton::clicked, this,
-          [this] { queueDock->setVisible(!queueDock->isVisible()); });
+          [this] { guarded([&] { navigate("Now Playing"); }); });
   connect(v, &QPushButton::clicked, this, [this] { showVisualizer(false); });
   draftDock = new QDockWidget("Playlist Draft", this);
   draftDock->setObjectName("draftDock");
@@ -627,53 +724,6 @@ void MainWindow::buildUi() {
   draftDock->setWidget(dw);
   addDockWidget(Qt::RightDockWidgetArea, draftDock);
   draftDock->hide();
-  queueDock = new QDockWidget("Up Next", this);
-  queueDock->setObjectName("queueDock");
-  auto *qw = new QWidget;
-  auto *ql = new QVBoxLayout(qw);
-  queueList = new DropList;
-  queueList->setAccessibleName("Queue occurrences");
-  ql->addWidget(queueList);
-  auto *qb = new QHBoxLayout;
-  ql->addLayout(qb);
-  for (auto text : {"Up", "Down", "Remove", "Clear Upcoming", "Undo"}) {
-    auto *b = new QPushButton(text);
-    qb->addWidget(b);
-    connect(b, &QPushButton::clicked, this, [this, text] {
-      guarded([&] {
-        auto items = queueList->selectedItems();
-        QVector<int> rows;
-        for (auto *i : items)
-          rows << queueList->row(i);
-        if (QString(text) == "Clear Upcoming")
-          queue.clearUpcoming();
-        else if (QString(text) == "Undo")
-          queue.undo();
-        else if (QString(text) == "Remove")
-          queue.remove(rows);
-        else if (!rows.isEmpty())
-          queue.move(rows[0], rows[0] + (QString(text) == "Up" ? -1 : 1));
-        rebuildPlan(audio.playing(), audio.position());
-        refreshQueue();
-      });
-    });
-  }
-  queueDock->setWidget(qw);
-  addDockWidget(Qt::BottomDockWidgetArea, queueDock);
-  queueDock->hide();
-  connect(queueList, &DropList::tracksDropped, this, [this](auto ids) {
-    queue.append(db.tracks(ids));
-    rebuildPlan(audio.playing(), audio.position());
-    refreshQueue();
-  });
-  connect(queueList->model(), &QAbstractItemModel::rowsMoved, this,
-          [this](auto, int from, int, auto, int dest) {
-            guarded([&] {
-              queue.move(from, dest > from ? dest - 1 : dest);
-              rebuildPlan(audio.playing(), audio.position());
-              refreshQueue();
-            });
-          });
 }
 void MainWindow::menus() {
   auto *f = menuBar()->addMenu("File");
@@ -724,9 +774,7 @@ void MainWindow::menus() {
     if (!p.isEmpty())
       openOnce(p);
   });
-  action(f, "Rip Audio CD…", "", [this] {
-    showCdRipper();
-  });
+  action(f, "Rip Audio CD…", "", [this] { showCdRipper(); });
   action(f, "Import M3U8…", "", [&] {
     auto p = QFileDialog::getOpenFileName(this, "Import local playlist", {},
                                           "M3U8 (*.m3u8 *.m3u)");
@@ -768,6 +816,10 @@ void MainWindow::menus() {
   action(f, "Quit", "Ctrl+Q", [&] { close(); });
   auto *e = menuBar()->addMenu("Edit");
   action(e, "Undo", "Ctrl+Z", [&] {
+    if (view == "Now Playing") {
+      editNowPlaying("undo");
+      return;
+    }
     bool coverChange = db.undoLabel() == "Change album covers";
     db.undo();
     if (coverChange) {
@@ -838,14 +890,9 @@ void MainWindow::menus() {
           QVector<Id> ids;
           for (auto id : lists)
             ids += db.resolve(id);
-          queue.replace(db.tracks(ids));
-          startQueue(queue.advance());
+          startDirect(ids, lists.size() == 1 ? lists.first() : 0, {}, lists);
         },
-        [&](Id id) {
-          view = "Playlist";
-          playlistId = id;
-          filter();
-        });
+        [&](Id id) { navigate("Playlist", id); });
     refresh();
   });
   action(l, "New Smart Playlist…", "", [&] {
@@ -966,25 +1013,55 @@ void MainWindow::menus() {
   table->addAction(selectedAction);
   action(p, "Next", "Ctrl+Right", [&] { next(); });
   action(p, "Previous", "Ctrl+Left", [&] { previous(); });
-  action(p, "Play Next", "Ctrl+Shift+Right", [&] {
-    queue.append(db.tracks(selected()), true);
-    rebuildPlan(audio.playing(), audio.position());
-    refreshQueue();
+  action(p, "Add Song to Now Playing", "", [&] { addToNowPlaying(false); });
+  action(p, "Add Selected to Now Playing", "", [&] { addToNowPlaying(false); });
+  action(p, "Add All to Now Playing", "", [&] { addToNowPlaying(true); });
+  action(p, "Play Next", "Ctrl+Shift+Right",
+         [&] { addToNowPlaying(false, false, true); });
+  action(p, "Play Last", "", [&] { addToNowPlaying(false); });
+  action(p, "Return to Source", "Ctrl+J", [&] { returnToSource(); });
+  action(p, "Resume Playlist", "", [&] {
+    if (directQueue.entries.isEmpty())
+      return;
+    switchSource(false);
+    stopBoundary = false;
+    audio.stopAfter(-1);
+    if (audio.decodingFinished() && audio.bufferedFrames() == 0)
+      startQueue(directQueue.current);
+    else {
+      audio.play();
+      wasPlaying = true;
+      refreshQueue();
+    }
+    persistPlayback();
   });
-  action(p, "Play Last", "", [&] {
-    queue.append(db.tracks(selected()));
-    rebuildPlan(audio.playing(), audio.position());
-    refreshQueue();
-  });
+  for (auto pair : {std::pair{"Remove from Now Playing", "remove"},
+                    std::pair{"Clear Now Playing", "clear"},
+                    std::pair{"Undo Queue Edit", "undo"},
+                    std::pair{"Move Queue Selection Up", "up"},
+                    std::pair{"Move Queue Selection Down", "down"}}) {
+    auto op = QString(pair.second);
+    QString shortcut = op == "remove" ? "Backspace"
+                       : op == "up"   ? "Alt+Up"
+                       : op == "down" ? "Alt+Down"
+                                      : QString();
+    auto a = action(p, pair.first, shortcut, [this, op] {
+      if (view == "Now Playing")
+        editNowPlaying(op);
+    });
+    a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    table->addAction(a);
+  }
   action(p, "Save Queue as Playlist…", "", [&] {
-    if (queue.omitted())
-      Dialogs::message(
-          this, "One-time Files Omitted",
-          QString("%1 one-time files will not be saved.").arg(queue.omitted()));
+    if (nowQueue.omitted())
+      Dialogs::message(this, "One-time Files Omitted",
+                       QString("%1 one-time files will not be saved.")
+                           .arg(nowQueue.omitted()));
     auto n = Dialogs::name(this, "Save Queue");
     if (n) {
-      db.createPlaylist(*n, queue.saveable());
+      db.createPlaylist(*n, nowQueue.saveable());
       refreshSidebar();
+      updatePlaybackMarkers();
     }
   });
   action(p, "Bookmarks…", "Ctrl+B", [&] { bookmarks(); });
@@ -1039,7 +1116,7 @@ void MainWindow::menus() {
     table->viewport()->update();
   });
   v->addAction(draftDock->toggleViewAction());
-  v->addAction(queueDock->toggleViewAction());
+  action(v, "Now Playing", "Ctrl+Shift+N", [&] { navigate("Now Playing"); });
   action(v, "Mini-player", "Ctrl+Shift+P", [&] { miniPlayer(); });
   action(v, "Music Responsive Visualizer", "Ctrl+Shift+V",
          [&] { showVisualizer(false); });
@@ -1081,12 +1158,27 @@ void MainWindow::menus() {
   connect(table, &QWidget::customContextMenuRequested, this,
           [this](QPoint point) {
             QMenu m;
-            for (auto key :
-                 {"Play Selected", "Play Next", "Play Last",
-                  "New Playlist from Selection", "Add to Playlist…",
-                  "Track Details…", "Change Album Cover…",
-                  "Find Missing Covers…", "Show Containing Playlists…",
-                  "Toggle Favorite", "Locate File…", "Remove from Playlist"})
+            for (auto key : {"Play Selected",
+                             "Add Song to Now Playing",
+                             "Add Selected to Now Playing",
+                             "Add All to Now Playing",
+                             "Play Next",
+                             "Play Last",
+                             "Remove from Now Playing",
+                             "Clear Now Playing",
+                             "Undo Queue Edit",
+                             "Move Queue Selection Up",
+                             "Move Queue Selection Down",
+                             "Resume Playlist",
+                             "New Playlist from Selection",
+                             "Add to Playlist…",
+                             "Track Details…",
+                             "Change Album Cover…",
+                             "Find Missing Covers…",
+                             "Show Containing Playlists…",
+                             "Toggle Favorite",
+                             "Locate File…",
+                             "Remove from Playlist"})
               m.addAction(actions[key]);
             m.exec(table->viewport()->mapToGlobal(point));
           });
@@ -1108,13 +1200,13 @@ void MainWindow::refreshSidebar() {
       expanded.insert((*it)->data(0, Qt::UserRole).toString() + "/" +
                       (*it)->data(0, Qt::UserRole + 1).toString());
   sidebar->clear();
-  for (auto name : {"Music", "Albums", "Album Collections", "Artists",
-                    "Favorites", "Folders", "Up Next", "History",
+  for (auto name : {"Now Playing", "Music", "Albums", "Album Collections",
+                    "Artists", "Favorites", "Folders", "History",
                     "Never Played", "Unfinished", "Not in Playlists"}) {
     auto *i = new QTreeWidgetItem(sidebar, {name});
     i->setData(0, Qt::UserRole, QString(name));
     if (QString(name) == "Album Collections")
-      for (auto collection : db.collections().keys()) {
+      for (auto collection : alphabeticallySorted(db.collections().keys())) {
         auto *c = new QTreeWidgetItem(i, {collection});
         c->setData(0, Qt::UserRole, "Collection");
         c->setData(0, Qt::UserRole + 1, collection);
@@ -1159,7 +1251,7 @@ void MainWindow::syncSidebarSelection() {
     auto detail = item->data(0, Qt::UserRole + 1);
     if ((view == "Playlist" && detail.toLongLong() != playlistId) ||
         (view == "Collection" && detail.toString() != collection) ||
-        (view == "Folder" && detail.toString() != folder->text()))
+        (view == "Folder" && detail.toString() != indexedFolder))
       continue;
     sidebar->setCurrentItem(item);
     for (auto parent = item->parent(); parent; parent = parent->parent())
@@ -1191,6 +1283,7 @@ void MainWindow::refreshBrowseGroups() {
   splitAlbumsByArtist->setVisible(view == "Albums");
   if (!visible)
     return;
+  auto query = filteredQuery(false);
   const bool combinedAlbums =
       view == "Albums" && !splitAlbumsByArtist->isChecked();
   const int countColumn = combinedAlbums ? 2 : 1;
@@ -1224,7 +1317,11 @@ void MainWindow::refreshBrowseGroups() {
     auto rows = db.sql(
         "SELECT gene_fold(coalesce(json_extract(data,'$.artist'),'')), "
         "min(coalesce(json_extract(data,'$.artist'),'')),count(*) FROM tracks "
-        "WHERE removed=0 GROUP BY 1 ORDER BY 1");
+        "WHERE " +
+            query.where +
+            " GROUP BY 1 "
+            "ORDER BY gene_sort(min(json_extract(data,'$.artist'))),1",
+        query.parameters);
     for (const auto &row : rows)
       add(row[0].toString(),
           row[1].toString().isEmpty() ? "Unknown artist" : row[1].toString(),
@@ -1235,25 +1332,36 @@ void MainWindow::refreshBrowseGroups() {
     QHash<QString, QStringList> albumArtists;
     const auto credits = db.sql(
         "WITH credits AS (SELECT " + albumBrowseGroup +
-        " AS album_key,coalesce(nullif(trim(json_extract(data,'$.artist')),''),"
-        "nullif(trim(json_extract(data,'$.albumArtist')),''),'') AS credit "
-        "FROM tracks WHERE removed=0) "
-        "SELECT album_key,min(credit),count(*) FROM credits "
-        "GROUP BY album_key,gene_fold(credit) "
-        "ORDER BY album_key,count(*) DESC,"
-        "gene_fold(coalesce(nullif(min(credit),''),'Unknown "
-        "artist')),min(credit)");
+            " AS "
+            "album_key,coalesce(nullif(trim(json_extract(data,'$.artist')),''),"
+            "nullif(trim(json_extract(data,'$.albumArtist')),''),'') AS credit "
+            "FROM tracks WHERE " +
+            query.where +
+            ") "
+            "SELECT album_key,min(credit),count(*) FROM credits "
+            "GROUP BY album_key,gene_fold(credit) "
+            "ORDER BY album_key,count(*) DESC,"
+            "gene_sort(coalesce(nullif(min(credit),''),'Unknown "
+            "artist')),min(credit)",
+        query.parameters);
     for (const auto &credit : credits)
       albumArtists[credit[0].toString()]
           << (credit[1].toString().isEmpty() ? "Unknown artist"
                                              : credit[1].toString());
-    const auto rows = db.sql(
-        "SELECT " + albumBrowseGroup +
-        ",min(json_extract(data,'$.album')),"
-        "min(json_extract(data,'$.edition')),count(*),"
-        "json_group_array(DISTINCT release_key) FROM tracks WHERE removed=0 "
-        "GROUP BY " +
-        albumBrowseGroup + " ORDER BY " + albumBrowseGroup);
+    const auto rows =
+        db.sql("SELECT " + albumBrowseGroup +
+                   ",min(json_extract(data,'$.album')),"
+                   "min(json_extract(data,'$.edition')),count(*),"
+                   "json_group_array(DISTINCT release_key) FROM tracks WHERE " +
+                   query.where +
+                   " "
+                   "GROUP BY " +
+                   albumBrowseGroup +
+                   " ORDER BY "
+                   "gene_sort(min(json_extract(data,'$.album'))),"
+                   "gene_sort(min(json_extract(data,'$.edition')))," +
+                   albumBrowseGroup,
+               query.parameters);
     for (const auto &row : rows) {
       QString label =
           row[1].toString().isEmpty() ? "Unknown album" : row[1].toString();
@@ -1275,9 +1383,16 @@ void MainWindow::refreshBrowseGroups() {
         "SELECT release_key,min(json_extract(data,'$.album')),"
         "min(coalesce(nullif(json_extract(data,'$.albumArtist'),''),"
         "json_extract(data,'$.artist'))),min(json_extract(data,'$.edition')),"
-        "count(*) FROM tracks WHERE removed=0 GROUP BY release_key "
-        "ORDER BY "
-        "gene_fold(min(json_extract(data,'$.album'))),2,3,4,release_key");
+        "count(*) FROM tracks WHERE " +
+            query.where +
+            " GROUP BY release_key "
+            "ORDER BY "
+            "gene_sort(min(json_extract(data,'$.album'))),"
+            "gene_sort(min(coalesce(nullif(json_extract(data,'$.albumArtist'),'"
+            "'),"
+            "json_extract(data,'$.artist')))),"
+            "gene_sort(min(json_extract(data,'$.edition'))),2,3,4,release_key",
+        query.parameters);
     for (const auto &row : rows) {
       QString label =
           row[1].toString().isEmpty() ? "Unknown album" : row[1].toString();
@@ -1289,11 +1404,20 @@ void MainWindow::refreshBrowseGroups() {
     }
   } else if (view == "Album Collections") {
     const auto collections = db.collections();
-    for (auto it = collections.begin(); it != collections.end(); ++it)
-      add(it.key(), it.key(), db.collectionTracks(it.key()).size());
+    auto matching = db.select(query);
+    QSet<Id> allowed(matching.begin(), matching.end());
+    for (const auto &name : alphabeticallySorted(collections.keys())) {
+      int count = 0;
+      for (Id id : db.collectionTracks(name))
+        if (allowed.contains(id))
+          ++count;
+      if (count)
+        add(name, name, count);
+    }
   } else {
     QMap<QString, int> paths;
-    for (const auto &row : db.sql("SELECT path FROM tracks WHERE removed=0"))
+    for (const auto &row : db.sql(
+             "SELECT path FROM tracks WHERE " + query.where, query.parameters))
       ++paths[QFileInfo(row[0].toString()).absolutePath()];
     const auto direct = paths;
     for (auto it = direct.begin(); it != direct.end(); ++it) {
@@ -1323,45 +1447,27 @@ void MainWindow::refreshBrowseGroups() {
         break;
       }
     }
-  browseFiltered = selected != all;
-  if (!browseFiltered)
-    browseValue.clear();
+  if (browseFiltered && selected == all)
+    selected = nullptr;
   browseGroups->setCurrentItem(selected);
 }
 void MainWindow::selectView(QTreeWidgetItem *i) {
   auto destination = i->data(0, Qt::UserRole).toString();
-  if (destination == "Up Next" || destination == "History" ||
-      destination == "Playlists" || destination == "Smart Playlists") {
-    if (destination == "Up Next")
-      queueDock->show();
-    else if (destination == "History")
+  if (destination == "History" || destination == "Playlists" ||
+      destination == "Smart Playlists") {
+    if (destination == "History")
       Dialogs::history(this, db);
     else
       actions["Manage Playlists…"]->trigger();
     syncSidebarSelection();
     return;
   }
-  saveLayout();
-  view = destination;
-  playlistId = 0;
-  collection.clear();
-  browseFiltered = false;
-  browseValue.clear();
-  clearViewFilters();
-  if (view == "Playlist")
-    playlistId = i->data(0, Qt::UserRole + 1).toLongLong();
-  if (view == "Collection")
-    collection = i->data(0, Qt::UserRole + 1).toString();
-  if (view == "Folder")
-    folder->setText(i->data(0, Qt::UserRole + 1).toString());
-  if (view == "Folders" || view == "Album Collections")
-    i->setExpanded(true);
-  restoreLayout();
-  refreshBrowseGroups();
-  facets();
-  filter();
+  navigate(destination,
+           destination == "Playlist" ? i->data(0, Qt::UserRole + 1).toLongLong()
+                                     : 0,
+           i->data(0, Qt::UserRole + 1).toString());
 }
-Query MainWindow::viewQuery() const {
+Query MainWindow::viewQuery(bool includeGroup) const {
   Query q;
   if (view == "Favorites")
     q.where += " AND json_extract(data,'$.favorite')=1";
@@ -1372,18 +1478,18 @@ Query MainWindow::viewQuery() const {
   if (view == "Not in Playlists")
     q.where +=
         " AND NOT EXISTS(SELECT 1 FROM occurrences WHERE track_id=tracks.id)";
-  if (browseFiltered && view == "Artists") {
+  if (includeGroup && browseFiltered && view == "Artists") {
     q.where += " AND gene_fold(coalesce(json_extract(data,'$.artist'),''))=?";
     q.parameters << browseValue;
   }
-  if (browseFiltered && view == "Albums") {
+  if (includeGroup && browseFiltered && view == "Albums") {
     if (splitAlbumsByArtist->isChecked())
       q.where += " AND release_key=?";
     else
       q.where += " AND " + albumBrowseGroup + "=?";
     q.parameters << browseValue;
   }
-  if (browseFiltered && view == "Folders") {
+  if (includeGroup && browseFiltered && view == "Folders") {
     QString prefix = QDir::cleanPath(browseValue) + "/";
     q.where += " AND substr(path,1,length(?))=?";
     q.parameters << prefix << prefix;
@@ -1391,47 +1497,46 @@ Query MainWindow::viewQuery() const {
   return q;
 }
 void MainWindow::filter() {
-  Query q = searchQuery(search->text());
+  auto remembered = browseState();
+  bool isQueue = view == "Now Playing";
+  browser->setVisible(!isQueue && db.setting("browser", true).toBool());
+  artistFacet->setVisible(view != "Artists");
+  albumFacet->setVisible(view != "Albums");
+  search->setEnabled(!isQueue);
+  scope->setEnabled(!isQueue);
+  if (isQueue) {
+    browseGroups->hide();
+    splitAlbumsByArtist->hide();
+    activeFilters->hide();
+    clearFilters->hide();
+    fullAlbum->hide();
+    table->horizontalHeader()->setSortIndicatorShown(false);
+    refreshQueue();
+    return;
+  }
   bool global = !search->text().isEmpty() && scope->currentIndex() == 0;
   if (!global) {
-    auto context = viewQuery();
-    q.where += " AND (" + context.where + ")";
-    q.parameters += context.parameters;
-    for (auto pair : {std::pair{genres, QString("genre")},
-                      {artists, QString("artist")},
-                      {albums, QString("album")}}) {
-      auto s = pair.first->currentItem() ? pair.first->currentItem()->text()
-                                         : QString();
-      if (!s.isEmpty() && s != "All") {
-        q.where +=
-            " AND gene_fold(json_extract(data,'$." + pair.second + "'))=?";
-        q.parameters << fold(s);
-      }
-    }
-    if (!year->text().isEmpty()) {
-      auto y = searchQuery("year:" + year->text());
-      q.where += " AND (" + y.where + ")";
-      q.parameters += y.parameters;
-    }
-    if (!folder->text().isEmpty()) {
-      q.where += " AND substr(path,1,length(?))=?";
-      QString prefix = QDir::cleanPath(folder->text()) + "/";
-      q.parameters << prefix << prefix;
-    }
+    facets();
+    refreshBrowseGroups();
   }
+  Query q = filteredQuery();
   if (!global && (view == "Artists" || view == "Albums")) {
-    q.order = "gene_fold(json_extract(data,'$.album')),"
+    q.order = "gene_sort(json_extract(data,'$.album')),"
               "release_key,json_extract(data,'$.disc'),json_extract(data,'$."
               "track'),id";
     if (view == "Artists")
-      q.order.prepend("gene_fold(json_extract(data,'$.artist')),");
+      q.order.prepend("gene_sort(json_extract(data,'$.artist')),"
+                      "gene_fold(json_extract(data,'$.artist')),");
     else if (!splitAlbumsByArtist->isChecked())
-      q.order = albumBrowseGroup +
+      q.order = "gene_sort(json_extract(data,'$.album')),"
+                "gene_sort(json_extract(data,'$.edition'))," +
+                albumBrowseGroup +
                 ",json_extract(data,'$.disc'),"
                 "json_extract(data,'$.track'),release_key,id";
   }
   double duration = 0;
   auto ids = db.select(q, &duration);
+  QStringList keys;
   if (!global &&
       (playlistId || !collection.isEmpty() || view == "Album Collections")) {
     QVector<Id> original;
@@ -1443,34 +1548,30 @@ void MainWindow::filter() {
       original = db.collectionTracks(browseValue);
     else {
       QSet<Id> seen;
-      for (const auto &name : db.collections().keys())
-        for (auto id : db.collectionTracks(name))
+      for (const auto &name : alphabeticallySorted(db.collections().keys()))
+        for (Id id : db.collectionTracks(name))
           if (!seen.contains(id)) {
             seen.insert(id);
             original << id;
           }
     }
-    if (search->text().isEmpty() && year->text().isEmpty() &&
-        folder->text().isEmpty() &&
-        (!genres->currentItem() || genres->currentItem()->text() == "All") &&
-        (!artists->currentItem() || artists->currentItem()->text() == "All") &&
-        (!albums->currentItem() || albums->currentItem()->text() == "All"))
-      ids = original;
-    else {
-      QSet<Id> allowed(ids.begin(), ids.end());
-      ids.clear();
-      for (auto id : original)
-        if (allowed.contains(id))
-          ids << id;
-    }
-    auto sum = db.sql(
-        "SELECT coalesce(sum(t.duration),0) FROM json_each(?) j JOIN tracks t "
-        "ON t.id=j.value",
-        {QString::fromUtf8(
-            QJsonDocument(idsJson(ids)).toJson(QJsonDocument::Compact))});
-    duration = sum[0][0].toDouble();
+    auto originalKeys =
+        playlistId ? playlistRowKeys(playlistId) : QStringList{};
+    QSet<Id> allowed(ids.begin(), ids.end());
+    ids.clear();
+    duration = 0;
+    QHash<Id, double> durations;
+    for (int i = 0; i < original.size(); ++i)
+      if (allowed.contains(original[i])) {
+        ids << original[i];
+        if (playlistId)
+          keys << originalKeys.value(i);
+        if (!durations.contains(original[i]))
+          durations[original[i]] = db.track(original[i]).duration;
+        duration += durations[original[i]];
+      }
   }
-  model->setIds(ids);
+  model->setIds(ids, keys);
   if (sortColumn >= 0)
     model->sort(sortColumn, sortOrder);
   ids = model->ids;
@@ -1480,7 +1581,7 @@ void MainWindow::filter() {
   else if (!collection.isEmpty())
     title = "Collection · " + collection;
   else if (view == "Folder")
-    title = "Folder · " + folder->text();
+    title = "Folder · " + indexedFolder;
   if (browseFiltered && browseGroups->currentItem())
     title += " · " + browseGroups->currentItem()->text(0);
   else if (view == "Artists")
@@ -1505,7 +1606,8 @@ void MainWindow::filter() {
                  : "No tracks in this view. Scan selected folders or clear "
                    "your filters.")
           : QString("%1 tracks · %2").arg(ids.size()).arg(timeText(duration)));
-  if (search->text().isEmpty() && searching) {
+  bool restoredSearch = search->text().isEmpty() && searching;
+  if (restoredSearch) {
     QSet<Id> wanted(beforeSearch.begin(), beforeSearch.end());
     QItemSelection selection;
     int start = -1;
@@ -1523,54 +1625,85 @@ void MainWindow::filter() {
     table->verticalScrollBar()->setValue(scrollBefore);
     searching = false;
   }
+  if (!restoredSearch)
+    restoreBrowseSelection(remembered);
+  QStringList filters;
+  for (auto pair : {std::pair{genres, QString("Genre")},
+                    std::pair{artists, QString("Artist")},
+                    std::pair{albums, QString("Album")}})
+    if (pair.first->currentRow() > 0 &&
+        !((pair.first == albums && view == "Albums") ||
+          (pair.first == artists && view == "Artists")))
+      filters << pair.second + ": " + pair.first->currentItem()->text();
+  if (!search->text().isEmpty())
+    filters << "Search: " + search->text();
+  if (!year->text().isEmpty())
+    filters << "Year: " + year->text();
+  if (!folder->text().isEmpty())
+    filters << "Folder: " + folder->text();
+  activeFilters->setText(filters.join(" · "));
+  activeFilters->setVisible(!filters.isEmpty());
+  clearFilters->setVisible(!filters.isEmpty() || browseFiltered);
+  fullAlbum->hide();
+  if (!global && view == "Albums" && browseFiltered) {
+    int total = db.select(viewQuery()).size();
+    if (total > ids.size()) {
+      activeFilters->setText(
+          QString("%1 of %2 tracks match · ").arg(ids.size()).arg(total) +
+          filters.join(" · "));
+      activeFilters->show();
+      fullAlbum->show();
+    }
+  }
+  updateViewControls();
+  updatePlaybackMarkers();
 }
 void MainWindow::facets() {
   if (updating)
     return;
   updating = true;
-  auto context = viewQuery();
-  if (playlistId || !collection.isEmpty() || view == "Album Collections") {
-    QVector<Id> ids;
-    if (playlistId)
-      ids = db.resolve(playlistId);
-    else if (!collection.isEmpty())
-      ids = db.collectionTracks(collection);
-    else if (browseFiltered)
-      ids = db.collectionTracks(browseValue);
-    else
-      for (const auto &name : db.collections().keys())
-        ids += db.collectionTracks(name);
-    context.where += " AND id IN (SELECT value FROM json_each(?))";
-    context.parameters << QString::fromUtf8(
-        QJsonDocument(idsJson(ids)).toJson(QJsonDocument::Compact));
-  }
-  if (view == "Folder" && !folder->text().isEmpty()) {
-    const auto prefix = QDir::cleanPath(folder->text()) + "/";
-    context.where += " AND substr(path,1,length(?))=?";
-    context.parameters << prefix << prefix;
-  }
+  auto context = filteredQuery(false, false);
   QStringList clauses{context.where};
   QVariantList args = context.parameters;
   for (auto pair : {std::pair{genres, QString("genre")},
                     {artists, QString("artist")},
                     {albums, QString("album")}}) {
     auto *w = pair.first;
-    QString chosen = w->currentItem() ? w->currentItem()->text() : "All";
-    QString where = clauses.join(" AND ");
+    QSignalBlocker block(w);
+    if ((w == albums && view == "Albums") ||
+        (w == artists && view == "Artists")) {
+      w->clear();
+      w->addItem("All");
+      w->setCurrentRow(0);
+      if (w == artists && browseFiltered) {
+        clauses << "gene_fold(coalesce(json_extract(data,'$.artist'),''))=?";
+        args << browseValue;
+      }
+      continue;
+    }
+    QString chosen = w->currentRow() > 0 && w->currentItem()
+                         ? w->currentItem()->text()
+                         : QString();
     auto rows = db.sql("SELECT DISTINCT json_extract(data,'$." + pair.second +
-                           "') FROM tracks WHERE " + where +
-                           " ORDER BY 1 COLLATE NOCASE",
+                           "') FROM tracks WHERE " + clauses.join(" AND ") +
+                           " ORDER BY gene_sort(json_extract(data,'$." +
+                           pair.second + "')),1",
                        args);
     w->clear();
     w->addItem("All");
-    for (auto r : rows)
-      if (!r[0].toString().isEmpty())
+    int selectedRow = 0;
+    for (const auto &r : rows)
+      if (!r[0].toString().isEmpty()) {
         w->addItem(r[0].toString());
-    auto found = w->findItems(chosen, Qt::MatchExactly);
-    w->setCurrentItem(found.isEmpty() ? w->item(0) : found[0]);
-    if (found.isEmpty())
-      chosen = "All";
-    if (chosen != "All") {
+        if (!chosen.isEmpty() && chosen == r[0].toString())
+          selectedRow = w->count() - 1;
+      }
+    if (!chosen.isEmpty() && selectedRow == 0) {
+      w->addItem(chosen);
+      selectedRow = w->count() - 1;
+    }
+    w->setCurrentRow(selectedRow);
+    if (!chosen.isEmpty()) {
       clauses << "gene_fold(json_extract(data,'$." + pair.second + "'))=?";
       args << fold(chosen);
     }
@@ -1579,8 +1712,6 @@ void MainWindow::facets() {
 }
 void MainWindow::refresh() {
   refreshSidebar();
-  refreshBrowseGroups();
-  facets();
   filter();
   updateCover();
 }
@@ -1781,8 +1912,7 @@ void MainWindow::openOnce(const QString &path) {
   Decoder d(path);
   auto t = d.metadata();
   t.id = 0;
-  queue.replace({t});
-  startQueue(queue.advance());
+  addQueueTracks({t}, {}, {}, true);
 }
 void MainWindow::scanFolder(const QString &path) {
   if (Dialogs::scan(this, db, path)) {
@@ -1791,20 +1921,60 @@ void MainWindow::scanFolder(const QString &path) {
   }
 }
 void MainWindow::playSelection() {
-  const auto rows = table->selectionModel()->selectedRows();
-  if (rows.size() == 1) {
-    // Keep the visible order and the selected occurrence, including repeats.
-    queue.replace(db.tracks(model->ids));
-    startQueue(rows.first().row());
+  auto rows = table->selectionModel()->selectedRows();
+  if (rows.isEmpty())
     return;
-  }
-  auto ids = selected();
-  if (ids.isEmpty())
-    ids = model->ids;
-  if (ids.isEmpty())
-    return;
-  queue.replace(db.tracks(ids));
-  startQueue(queue.advance());
+  std::sort(rows.begin(), rows.end(),
+            [](auto a, auto b) { return a.row() < b.row(); });
+  if (view == "Now Playing") {
+    auto key = model->keys.value(rows.first().row());
+    audio.pause();
+    flushEvents();
+    syncPlaybackPosition();
+    switchSource(true);
+    int row = -1;
+    for (int i = 0; i < nowQueue.entries.size(); ++i)
+      if (nowQueue.entries[i].occurrence == key)
+        row = i;
+    if (row >= 0 && row < nowQueue.entries.size()) {
+      double position = nowQueue.entries[row].resumePosition;
+      startQueue(row, true, position);
+    }
+  } else if (playlistId &&
+             (search->text().isEmpty() || scope->currentIndex() != 0)) {
+    audio.pause();
+    flushEvents();
+    syncPlaybackPosition();
+    switchSource(false);
+    QVector<Track> tracks;
+    QStringList keys;
+    for (int i = 0; i < model->rowCount(); ++i)
+      if (rows.size() == 1 ||
+          std::any_of(rows.begin(), rows.end(),
+                      [i](auto r) { return r.row() == i; })) {
+        tracks << model->at(i);
+        keys << model->keys.value(i);
+      }
+    directQueue.replace(tracks);
+    directPlaylist = playlistId;
+    directName = db.playlist(playlistId).name;
+    directSource = browseState(false);
+    directSource["label"] = directName;
+    directQueue.setMode(
+        Shuffle(db.setting("playlistShuffle/" + QString::number(playlistId), 0)
+                    .toInt()));
+    directQueue.repeat = Repeat(
+        db.setting("playlistRepeat/" + QString::number(playlistId), 0).toInt());
+    for (int i = 0; i < directQueue.entries.size(); ++i) {
+      directQueue.entries[i].source = directSource;
+      directQueue.entries[i].sourceOccurrence = keys.value(i);
+    }
+    directPosition = 0;
+    directVisit.clear();
+    startQueue(rows.size() == 1 ? rows.first().row() : 0);
+  } else
+    addToNowPlaying(false, true);
+  persistPlayback();
 }
 void MainWindow::startQueue(int index, bool play, double position) {
   if (index < 0) {
@@ -1813,10 +1983,11 @@ void MainWindow::startQueue(int index, bool play, double position) {
     return;
   }
   audio.setAB(-1, -1);
-  queue.start(index);
-  if (normalization && !queue.entries[index].track.loudness &&
-      !queue.entries[index].track.trackGain)
-    scheduleAnalysis({queue.entries[index].track});
+  activeQueue().start(index);
+  index = activeQueue().current;
+  if (normalization && !activeQueue().entries[index].track.loudness &&
+      !activeQueue().entries[index].track.trackGain)
+    scheduleAnalysis({activeQueue().entries[index].track});
   stopBoundary = false;
   pendingFailedTrack = false;
   rebuildPlan(play, position, false);
@@ -1832,84 +2003,113 @@ void MainWindow::rebuildPlan(bool play, double position, bool preserveVisit) {
     oldVisit = visits.value(audio.currentItem());
   }
   plan.clear();
+  completedOccurrences.clear();
   visits.clear();
   visitSeconds.clear();
   observedItem = -1;
-  if (queue.current >= 0 && queue.current < queue.entries.size()) {
-    plan << queue.entries[queue.current];
-    if (queue.repeat != Repeat::One && queue.mode != Shuffle::Random)
-      for (auto id : queue.remaining)
-        for (auto e : queue.entries)
-          if (e.occurrence == id)
-            plan << e;
+  if (activeQueue().current >= 0 &&
+      activeQueue().current < activeQueue().entries.size()) {
+    plan << activeQueue().entries[activeQueue().current];
+    if (activeQueue().repeat != Repeat::One &&
+        activeQueue().mode != Shuffle::Random) {
+      QHash<QString, int> positions;
+      for (int i = 0; i < activeQueue().entries.size(); ++i)
+        positions.insert(activeQueue().entries[i].occurrence, i);
+      for (const auto &id : activeQueue().remaining) {
+        auto found = positions.constFind(id);
+        if (found != positions.cend())
+          plan << activeQueue().entries[found.value()];
+      }
+    }
   }
   audio.load(plan, position);
+  if (plan.isEmpty()) {
+    now->setText(playingNow ? "Now Playing is empty." : "Playlist finished.");
+    clock->setText("0:00 / 0:00");
+    seek->setValue(0);
+  }
   for (int i = 0; i < plan.size(); ++i)
     visits[i] =
-        i == 0 && plan[i].occurrence == oldOccurrence && !oldVisit.isEmpty()
+        playingNow ? plan[i].occurrence
+        : i == 0 && plan[i].occurrence == oldOccurrence && !oldVisit.isEmpty()
             ? oldVisit
             : QUuid::createUuid().toString(QUuid::WithoutBraces);
   if (play && !plan.isEmpty())
     audio.play();
-  wasPlaying = play;
+  wasPlaying = play && !plan.isEmpty();
   refreshQueue();
 }
 void MainWindow::togglePlay() {
   if (audio.playing()) {
     audio.pause();
     wasPlaying = false;
-  } else if (queue.current < 0) {
-    if (queue.entries.isEmpty())
-      playSelection();
-    else
-      startQueue(queue.advance());
-  } else if (audio.decodingFinished() && audio.bufferedFrames() == 0) {
-    startQueue(queue.current);
-  } else {
-    stopBoundary = false;
-    audio.stopAfter(-1);
-    audio.play();
-    wasPlaying = true;
+    flushEvents();
+    syncPlaybackPosition();
+  } else if (!activeQueue().entries.isEmpty()) {
+    if (playingNow)
+      resumeNowPlaying();
+    else if (activeQueue().current < 0 || plan.isEmpty())
+      startQueue(activeQueue().advance());
+    else if (audio.decodingFinished() && audio.bufferedFrames() == 0)
+      startQueue(activeQueue().current);
+    else {
+      stopBoundary = false;
+      audio.stopAfter(-1);
+      audio.play();
+      wasPlaying = true;
+    }
   }
+  refreshQueue();
+  persistPlayback();
 }
 void MainWindow::next(bool manual) {
+  audio.pause();
   flushEvents();
+  syncPlaybackPosition();
   int item = audio.currentItem();
   if (manual && item >= 0 && item < plan.size())
     db.recordVisit(visits[item], plan[item].track.id, 0, audio.position(), true,
                    false);
-  if (item >= 0 && item < plan.size()) {
-    auto key = plan[item].occurrence;
-    for (int i = 0; i < queue.entries.size(); ++i)
-      if (queue.entries[i].occurrence == key) {
-        queue.current = i;
-        break;
-      }
-  }
-  int n = queue.advance(manual);
+  int n = activeQueue().advance(manual);
   if (n < 0) {
-    audio.pause();
+    rebuildPlan(false);
     wasPlaying = false;
   } else
-    startQueue(n);
+    startQueue(n, true, playingNow ? nowQueue.entries[n].resumePosition : 0);
+  refreshQueue();
+  persistPlayback();
 }
 void MainWindow::previous() {
-  if (audio.position() > 3)
+  if (playingNow || audio.position() > 3)
     audio.seek(0);
   else
-    startQueue(queue.previous());
+    startQueue(activeQueue().previous());
 }
 void MainWindow::flushEvents(bool force) {
   bool paused = db.setting("historyPaused", false).toBool();
-  for (auto e : audio.events())
-    if (e.item >= 0 && e.item < plan.size() && !paused) {
+  bool changed = false;
+  for (auto e : audio.events()) {
+    if (e.item < 0 || e.item >= plan.size())
+      continue;
+    if (playingNow && e.ended &&
+        !completedOccurrences.contains(plan[e.item].occurrence)) {
+      completedOccurrences.insert(plan[e.item].occurrence);
+      nowQueue.consume(plan[e.item].occurrence);
+      changed = true;
+    }
+    if (!paused) {
       visitSeconds[e.item] += e.listened;
       auto &pending = pendingHistory[e.item];
       pending.item = e.item;
       pending.listened += e.listened;
       pending.position = e.position;
-      pending.ended = pending.ended || e.ended;
+      pending.ended |= e.ended;
     }
+  }
+  if (changed) {
+    refreshQueue();
+    persistPlayback();
+  }
   if (paused) {
     pendingHistory.clear();
     return;
@@ -1939,12 +2139,14 @@ void MainWindow::tick() {
     }
     if (audio.position() > .1)
       failedOccurrences.clear();
-    if (pendingFailedTrack && audio.decodingFinished() && !audio.playing() &&
-        audio.position() < .1 && !plan.isEmpty()) {
+    if (!playingNow && pendingFailedTrack && audio.decodingFinished() &&
+        !audio.playing() && audio.position() < .1 && !plan.isEmpty()) {
       pendingFailedTrack = false;
       failedOccurrences.insert(plan[0].occurrence);
-      for (int candidate = 0; candidate < queue.entries.size(); ++candidate)
-        if (!failedOccurrences.contains(queue.entries[candidate].occurrence)) {
+      for (int candidate = 0; candidate < activeQueue().entries.size();
+           ++candidate)
+        if (!failedOccurrences.contains(
+                activeQueue().entries[candidate].occurrence)) {
           startQueue(candidate);
           break;
         }
@@ -1965,20 +2167,47 @@ void MainWindow::tick() {
       if (item != observedItem) {
         observedItem = item;
         updateCover();
-        for (int i = 0; i < queue.entries.size(); ++i)
-          if (queue.entries[i].occurrence == plan[item].occurrence) {
-            queue.start(i);
+        for (int i = 0; i < activeQueue().entries.size(); ++i)
+          if (activeQueue().entries[i].occurrence == plan[item].occurrence) {
+            if (playingNow) {
+              // The decoder may have skipped unreadable entries before this
+              // one.
+              for (int skipped = 0; skipped < i; ++skipped) {
+                auto key = nowQueue.entries[0].occurrence;
+                completedOccurrences.insert(key);
+                nowQueue.consume(key);
+              }
+            } else
+              activeQueue().start(i);
             break;
           }
         refreshQueue();
       }
     }
     playButton->setText(audio.playing() ? "Pause" : "Play");
+    updatePlaybackMarkers();
+    updateViewControls();
     if (wasPlaying && !audio.playing()) {
       wasPlaying = false;
-      if (!stopBoundary && !audio.deviceLost() && item == plan.size() - 1 &&
-          item >= 0 && audio.position() > 0.1 &&
-          (queue.repeat != Repeat::Off || queue.mode == Shuffle::Random))
+      if (playingNow && !audio.deviceLost() &&
+          (stopBoundary ||
+           (audio.decodingFinished() && audio.bufferedFrames() == 0))) {
+        if (!stopBoundary) {
+          for (const auto &entry : plan) {
+            completedOccurrences.insert(entry.occurrence);
+            nowQueue.consume(entry.occurrence);
+          }
+        }
+        rebuildPlan(false, nowQueue.entries.isEmpty()
+                               ? 0
+                               : nowQueue.entries[0].resumePosition);
+        stopBoundary = false;
+        persistPlayback();
+      } else if (!playingNow && !stopBoundary && !audio.deviceLost() &&
+                 item == plan.size() - 1 && item >= 0 &&
+                 audio.position() > 0.1 &&
+                 (activeQueue().repeat != Repeat::Off ||
+                  activeQueue().mode == Shuffle::Random))
         next(false);
     }
     if (sleepSeconds > 0 && sleepClock.elapsed() / 1000.0 >= sleepSeconds) {
@@ -2008,50 +2237,30 @@ void MainWindow::tick() {
           QFile::remove(dir.filePath(files.takeFirst()));
       }
     }
+    if (!error.isEmpty())
+      status->setText(error);
   });
 }
-void MainWindow::refreshQueue() {
-  QSignalBlocker block(queueList->model());
-  queueList->clear();
-  for (int i = 0; i < queue.entries.size(); ++i)
-    queueList->addItem((i == queue.current ? "▶  " : "") +
-                       queue.entries[i].track.title +
-                       (queue.entries[i].track.id == 0 ? " (one-time)" : ""));
-  shuffle->blockSignals(true);
-  shuffle->setCurrentIndex(int(queue.mode));
-  shuffle->blockSignals(false);
-  repeat->blockSignals(true);
-  repeat->setCurrentIndex(int(queue.repeat));
-  repeat->blockSignals(false);
-}
-QJsonObject MainWindow::sessionState() const {
-  auto state = queue.save(audio.position());
-  int item = audio.currentItem();
-  if (item >= 0 && item < plan.size() && plan[item].track.id > 0)
-    state["visit"] = visits.value(item);
-  return state;
-}
 void MainWindow::saveSession() {
-  if (queue.omitted())
+  if (nowQueue.omitted() + directQueue.omitted())
     Dialogs::message(
         this, "One-time Files Omitted",
         QString("%1 one-time files and their positions will be omitted.")
-            .arg(queue.omitted()));
+            .arg(nowQueue.omitted() + directQueue.omitted()));
   auto n = Dialogs::name(this, "Save Paused Session");
-  if (n)
+  if (n) {
+    flushEvents();
     db.saveSession(*n, sessionState());
+  }
 }
 void MainWindow::loadSession() {
   auto sessions = db.sessions();
   bool ok;
   auto name = QInputDialog::getItem(this, "Restore Paused Session", "Session",
-                                    sessions.keys(), 0, false, &ok);
-  if (ok) {
-    queue.restore(sessions[name], db);
-    rebuildPlan(false, sessions[name]["position"].toDouble());
-    if (sessions[name].contains("visit") && !plan.isEmpty())
-      visits[0] = sessions[name]["visit"].toString();
-  }
+                                    alphabeticallySorted(sessions.keys()), 0,
+                                    false, &ok);
+  if (ok)
+    restorePlayback(sessions[name]);
 }
 void MainWindow::bookmarks() {
   if (audio.currentItem() < 0 || audio.currentItem() >= plan.size())
@@ -2253,11 +2462,15 @@ void MainWindow::containing() {
     }
   l->addWidget(list);
   connect(list, &QListWidget::itemDoubleClicked, &d, [&](auto *i) {
-    playlistId = i->data(Qt::UserRole).toLongLong();
-    view = "Playlist";
-    search->clear();
-    filter();
-    table->selectRow(i->data(Qt::UserRole + 1).toInt());
+    navigate("Playlist", i->data(Qt::UserRole).toLongLong());
+    auto key =
+        playlistRowKeys(playlistId).value(i->data(Qt::UserRole + 1).toInt());
+    int row = model->keys.indexOf(key);
+    if (row >= 0) {
+      table->selectRow(row);
+      table->scrollTo(model->index(row, 0));
+    }
+    revealPlaying();
     d.accept();
   });
   d.exec();
@@ -2327,14 +2540,10 @@ void MainWindow::finder() {
     QVector<Id> ids;
     for (auto id : lists)
       ids += db.resolve(id);
-    queue.replace(db.tracks(ids));
-    startQueue(queue.advance());
+    startDirect(ids, lists.size() == 1 ? lists.first() : 0, {}, lists);
   });
   connect(results, &QListWidget::itemDoubleClicked, &d, [&](auto *i) {
-    playlistId = i->data(Qt::UserRole).toLongLong();
-    view = "Playlist";
-    search->clear();
-    filter();
+    navigate("Playlist", i->data(Qt::UserRole).toLongLong());
     d.accept();
   });
   d.exec();
@@ -2424,7 +2633,7 @@ void MainWindow::equalizer() {
   connect(cross, &QDoubleSpinBox::valueChanged, &d, update);
   auto *presets = new QComboBox;
   auto saved = db.setting("eqPresets", QJsonObject()).toObject();
-  presets->addItems(saved.keys());
+  presets->addItems(alphabeticallySorted(saved.keys()));
   l->addWidget(presets);
   auto *row = new QHBoxLayout;
   l->addLayout(row);
@@ -2442,7 +2651,7 @@ void MainWindow::equalizer() {
       saved[*n] = dsp.json();
       db.setSetting("eqPresets", saved);
       presets->clear();
-      presets->addItems(saved.keys());
+      presets->addItems(alphabeticallySorted(saved.keys()));
     }
   });
   auto *load = new QPushButton("Apply Preset");
@@ -2603,6 +2812,8 @@ void MainWindow::applyTheme() {
   auto font = QApplication::font();
   font.setPointSize(db.setting("textSize", 13).toInt());
   setFont(font);
+  for (auto list : {genres, artists, albums})
+    list->setMinimumHeight(QFontMetrics(font).height() + 12);
   table->verticalHeader()->setDefaultSectionSize(
       db.setting("rowHeight", 27).toInt());
   QString theme = db.setting("theme", "System").toString();
@@ -2659,10 +2870,29 @@ void MainWindow::restore() {
     // Nonmodal lookups may still be in flight. Cancel their callbacks before
     // a restore can replace track/job IDs with unrelated records.
     resetCoverDownloads();
+    flushEvents();
     db.restore(path);
-    queue.replace({});
+    nowQueue = Queue();
+    nowQueue.consuming = true;
+    directQueue = Queue();
+    directPosition = 0;
+    directSource = {};
+    directPlaylist = 0;
+    playingNow = true;
     audio.load({});
+    plan.clear();
+    visits.clear();
+    pendingHistory.clear();
+    completedOccurrences.clear();
+    browseStates.clear();
+    directName = "Playlist";
+    directVisit.clear();
+    applyBrowse({{"view", "Music"}, {"scope", 0}, {"sort", -1}});
     refresh();
+    auto savedSession = db.setting("automaticSession").toObject();
+    if (!savedSession.isEmpty())
+      restorePlayback(savedSession, true);
+    refreshQueue();
     applyTheme();
     if (!db.sql("SELECT 1 FROM cover_jobs WHERE slot=2 LIMIT 1").isEmpty())
       backgroundCovers();
@@ -2739,11 +2969,11 @@ void MainWindow::miniPlayer() {
     raise();
     activateWindow();
     if (audio.currentItem() >= 0 && audio.currentItem() < plan.size()) {
-      int r = model->ids.indexOf(plan[audio.currentItem()].track.id);
-      if (r >= 0) {
-        table->selectRow(r);
-        table->scrollTo(model->index(r, 0));
-      }
+      if (playingNow) {
+        navigate("Now Playing");
+        revealPlaying();
+      } else
+        returnToSource();
     }
     mini->hide();
   });
@@ -2757,6 +2987,13 @@ void MainWindow::miniPlayer() {
   mini->show();
 }
 void MainWindow::saveLayout() {
+  rememberBrowse();
+  if (!db.setting("historyPaused", false).toBool()) {
+    QJsonObject states;
+    for (auto it = browseStates.begin(); it != browseStates.end(); ++it)
+      states[it.key()] = it.value();
+    db.setSetting("browseStates", states);
+  }
   db.setSetting("geometry", QString::fromLatin1(saveGeometry().toBase64()));
   db.setSetting("windowState", QString::fromLatin1(saveState().toBase64()));
   db.setSetting(
@@ -2767,12 +3004,13 @@ void MainWindow::saveLayout() {
   db.setSetting("lastCollection", collection);
   db.setSetting("lastBrowseValue", browseValue);
   db.setSetting("lastBrowseFiltered", browseFiltered);
-  db.setSetting("lastFolder", view == "Folder" ? folder->text() : QString());
+  db.setSetting("lastFolder", view == "Folder" ? indexedFolder : QString());
   db.setSetting("sort/" + viewKey(), QJsonArray{sortColumn, int(sortOrder)});
   if (mini)
     db.setSetting("miniGeometry",
                   QString::fromLatin1(mini->saveGeometry().toBase64()));
-  db.setSetting("browser", browser->isVisible());
+  if (view != "Now Playing")
+    db.setSetting("browser", !browser->isHidden());
   db.setSetting("cover", cover->isVisible());
 }
 void MainWindow::restoreLayout() {
@@ -2805,13 +3043,15 @@ void MainWindow::closeEvent(QCloseEvent *e) {
   if (cdRipDialog && cdRipDialog->isBusy()) {
     if (!quittingAfterRip) {
       quittingAfterRip = true;
-      connect(cdRipDialog, &QObject::destroyed, this, [this] {
-        QTimer::singleShot(0, this, &QWidget::close);
-      });
+      connect(cdRipDialog, &QObject::destroyed, this,
+              [this] { QTimer::singleShot(0, this, &QWidget::close); });
     }
-    cdRipDialog->cancelAndClose(); e->ignore(); return;
+    cdRipDialog->cancelAndClose();
+    e->ignore();
+    return;
   }
-  if (cdRipDialog) cdRipDialog->close();
+  if (cdRipDialog)
+    cdRipDialog->close();
   if (backgroundLookup)
     backgroundLookup->pause();
   for (auto dialog :
@@ -2849,8 +3089,12 @@ void MainWindow::dropEvent(QDropEvent *e) {
   e->acceptProposedAction();
 }
 void MainWindow::showCdRipper(QString worker, QStringList arguments) {
-  if (!cdRipDialog) cdRipDialog = new CdRipDialog(this,std::move(worker),std::move(arguments));
-  cdRipDialog->show(); cdRipDialog->raise(); cdRipDialog->activateWindow();
+  if (!cdRipDialog)
+    cdRipDialog =
+        new CdRipDialog(this, std::move(worker), std::move(arguments));
+  cdRipDialog->show();
+  cdRipDialog->raise();
+  cdRipDialog->activateWindow();
 }
 void MainWindow::showAbout() {
   Dialogs::message(
@@ -2866,7 +3110,8 @@ void MainWindow::showAbout() {
 
 namespace gene {
 QString MainWindow::viewKey() const {
-  return view + "/" + QString::number(playlistId) + "/" + collection;
+  return view + "/" + QString::number(playlistId) + "/" + collection +
+         (view == "Folder" ? indexedFolder : QString());
 }
 void MainWindow::snapshotDraft() {
   QJsonArray a;
@@ -2880,6 +3125,16 @@ void MainWindow::snapshotDraft() {
                      {"children", children}};
   }
   draft->setProperty("undo", a.toVariantList());
+}
+bool MainWindow::event(QEvent *event) {
+  bool result = QMainWindow::event(event);
+  if (centralWidget() && (event->type() == QEvent::LayoutRequest ||
+                          event->type() == QEvent::Resize)) {
+    int required = qMax(500, minimumSizeHint().height());
+    if (minimumHeight() != required)
+      setMinimumHeight(required);
+  }
+  return result;
 }
 bool MainWindow::eventFilter(QObject *target, QEvent *event) {
   if (target == sidebar && (event->type() == QEvent::KeyPress ||
@@ -2922,6 +3177,12 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event) {
                     .array());
     if (targetSidebar) {
       auto item = sidebar->itemAt(drop->position().toPoint());
+      if (item && item->data(0, Qt::UserRole).toString() == "Now Playing") {
+        if (view != "Now Playing")
+          addToNowPlaying(false);
+        drop->acceptProposedAction();
+        return;
+      }
       if (!item || item->data(0, Qt::UserRole).toString() != "Playlist")
         throw Error("Drop onto an unlocked regular playlist.");
       auto p = db.playlist(item->data(0, Qt::UserRole + 1).toLongLong());
@@ -2961,6 +3222,30 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event) {
         draft->insertTopLevelItem(row++, x);
       draftDock->show();
     } else {
+      if (view == "Now Playing") {
+        if (drop->mimeData()->hasFormat(
+                "application/x-gene-queue-occurrences")) {
+          QVector<int> rows;
+          for (const auto &value :
+               QJsonDocument::fromJson(
+                   drop->mimeData()->data(
+                       "application/x-gene-queue-occurrences"))
+                   .array()) {
+            int row = model->keys.indexOf(value.toString());
+            if (row >= 0)
+              rows << row;
+          }
+          if (rows.isEmpty())
+            return;
+          auto target = table->indexAt(drop->position().toPoint());
+          editNowPlaying("move",
+                         target.isValid() ? target.row() : model->rowCount(),
+                         rows);
+        } else
+          addQueueTracks(db.tracks(ids), {}, {});
+        drop->acceptProposedAction();
+        return;
+      }
       if (!playlistId || drop->source() != table)
         throw Error("To add tracks, drop them onto a playlist in the sidebar "
                     "or the draft.");

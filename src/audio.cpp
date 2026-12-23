@@ -325,12 +325,14 @@ struct AudioEngine::Impl {
       for (int idx = first; idx < tracks.size() && !quit && epoch == generation;
            ++idx) {
         try {
-          if (!decoder)
+          if (!decoder) {
             decoder = std::make_unique<Decoder>(tracks[idx].track.path,
                                                 tracks[idx].track.identity,
                                                 rate, &quit);
-          if (idx == first && seekTo > 0)
-            decoder->seek(seekTo);
+            double resume = idx == first ? seekTo : tracks[idx].resumePosition;
+            if (resume > 0)
+              decoder->seek(resume);
+          }
           DspSettings settings;
           int mode;
           double fadeSeconds;
@@ -362,7 +364,9 @@ struct AudioEngine::Impl {
                 tracks[idx].track.trackTotal > 0 &&
                 tracks[idx].track.track == tracks[idx].track.trackTotal));
           size_t fadeFrames =
-              idx + 1 < tracks.size() && !(preserve && sameAlbum)
+              idx + 1 < tracks.size() && !(preserve && sameAlbum) &&
+                      tracks[idx].resumePosition == 0 &&
+                      tracks[idx + 1].resumePosition == 0
                   ? size_t(std::clamp(fadeSeconds, 0.0, 12.0) * rate)
                   : 0;
           if (fadeFrames) {
@@ -423,6 +427,8 @@ struct AudioEngine::Impl {
               next = std::make_unique<Decoder>(tracks[idx + 1].track.path,
                                                tracks[idx + 1].track.identity,
                                                rate, &quit);
+              if (tracks[idx + 1].resumePosition > 0)
+                next->seek(tracks[idx + 1].resumePosition);
             } catch (const std::exception &e) {
               std::lock_guard lock(mutex);
               error = QString::fromUtf8(e.what());

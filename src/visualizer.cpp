@@ -1,179 +1,263 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "visualizer.h"
+#include "wraplayout.h"
 #include <cmath>
-#include <numbers>
+
 namespace gene {
-static double noise(int i, quint32 seed) {
-  quint32 n = quint32(i) * 1664525u + seed * 1013904223u;
-  n ^= n >> 13;
-  n *= 1274126177u;
-  return double(n % 100000) / 100000;
-}
-QImage renderScene(QSize size, double seconds, const SceneConfig &c,
-                   double energy, bool ambient, std::array<float, 3> features) {
-  size = size.boundedTo(QSize(1920, 1080));
-  QImage image(size, QImage::Format_ARGB32_Premultiplied);
-  image.fill(QColor(5, 12, 24));
-  QPainter p(&image);
-  p.setRenderHint(QPainter::Antialiasing);
-  double t = seconds * c.speed * (c.reduced ? 0.12 : 1),
-         pulse = ambient ? 0.4 + 0.25 * sin(t * 0.7)
-                         : std::clamp(energy * 6, 0.0, 1.0);
-  double bass =
-      ambient ? pulse
-              : std::clamp(std::max(double(features[0]) * 12, pulse * .25), 0.0,
-                           1.0);
-  double treble =
-      ambient ? pulse
-              : std::clamp(std::max(double(features[1]) * 30, pulse * .15), 0.0,
-                           1.0);
-  double beat =
-      ambient ? pulse : std::clamp(double(features[2]) * 30, 0.0, 1.0);
-  int w = size.width(), h = size.height();
-  QColor primary = c.palette == 0   ? QColor(39, 205, 151)
-                   : c.palette == 1 ? QColor(133, 111, 240)
-                                    : QColor(234, 148, 72);
-  QColor gold(236, 198, 112);
-  if (c.scene == 0) {
-    for (int layer = 0; layer < 9; ++layer) {
-      QPainterPath path;
-      for (int x = 0; x <= w; x += 8) {
-        double y =
-            h * (0.3 + layer * .035) +
-            sin(x * .004 + t * .35 + layer * .18) * h * (.06 + bass * .1) +
-            sin(x * .009 - t * .2) * h * .05;
-        if (x == 0)
-          path.moveTo(x, y);
-        else
-          path.lineTo(x, y);
-      }
-      QColor color = layer % 3 ? primary : gold;
-      color.setAlphaF(std::clamp(c.intensity * (.08 + layer * .025), 0.0, 1.0));
-      p.setPen(QPen(color, 20 + layer * 5));
-      p.drawPath(path);
-    }
-    for (int i = 0; i < 80; ++i) {
-      double x = noise(i, c.seed) * w,
-             y = fmod(noise(i + 100, c.seed) * h +
-                          t * (5 + noise(i + 200, c.seed) * 10),
-                      h);
-      p.setPen(Qt::NoPen);
-      p.setBrush(QColor(238, 213, 150,
-                        int(50 + 100 * noise(i + 400, c.seed) * treble)));
-      p.drawEllipse(QPointF(x, y), 1.2, 1.2);
-    }
-  } else if (c.scene == 1) {
-    p.translate(w / 2, h / 2);
-    for (int layer = 0; layer < 2; ++layer) {
-      p.save();
-      p.rotate(t * (layer ? 6 : -8));
-      for (int i = 0; i < 12; ++i) {
-        p.rotate(30);
-        for (int ring = 0; ring < 5; ++ring) {
-          double radius = (ring + 1) * std::min(w, h) * .075 *
-                          (.8 + .25 * pulse + .3 * beat);
-          QPolygonF poly;
-          poly << QPointF(0, radius * .3) << QPointF(radius * .3, radius)
-               << QPointF(0, radius * 1.3) << QPointF(-radius * .3, radius);
-          QColor color = QColor::fromHsv(
-              (primary.hue() + i * 12 + ring * 24 + layer * 80) % 360, 160, 220,
-              int(c.intensity * 115));
-          p.setBrush(color);
-          p.setPen(QPen(QColor(230, 224, 209, 80), 1));
-          p.drawPolygon(poly);
-        }
-      }
-      p.restore();
-    }
-  } else {
-    QLinearGradient sky(0, 0, 0, h);
-    sky.setColorAt(0, QColor(8, 12, 35));
-    sky.setColorAt(1, QColor(30, 51, 53));
-    p.fillRect(image.rect(), sky);
-    p.setPen(QPen(QColor(7, 21, 27), 12));
-    for (int i = 0; i < 14; ++i) {
-      double x = noise(i, c.seed) * w;
-      p.drawLine(QPointF(x, h), QPointF(x + sin(i) * 40, h * .3));
-      p.drawLine(QPointF(x, h * .6), QPointF(x - 40, h * .4));
-    }
-    p.setPen(Qt::NoPen);
-    for (int i = 0; i < 110; ++i) {
-      double x = fmod(noise(i, c.seed) * w + sin(t * .2 + i) * 60 + w, w),
-             y = h * (.3 + .65 * noise(i + 100, c.seed)) + cos(t * .4 + i) * 25,
-             glow = .25 + .75 * pow(sin(t * .6 + i), 2);
-      if (!ambient)
-        glow *= .3 + pulse;
-      if (!ambient) {
-        p.setPen(QPen(
-            QColor(150, 210, 150, int(80 * std::min(1.0, pulse + beat))), 1.5));
-        p.drawLine(QPointF(x, y), QPointF(x - 20 * pulse, y + 8 * beat));
-        p.setPen(Qt::NoPen);
-      }
-      double r = (2 + glow * 5) * c.intensity;
-      QRadialGradient g(QPointF(x, y), r * 5);
-      QColor col = primary;
-      col.setAlphaF(std::clamp(glow * .7, 0.0, 1.0));
-      g.setColorAt(0, gold);
-      g.setColorAt(.2, col);
-      col.setAlpha(0);
-      g.setColorAt(1, col);
-      p.setBrush(g);
-      p.drawEllipse(QPointF(x, y), r * 5, r * 5);
-    }
+namespace {
+class SceneCanvas : public QWidget {
+public:
+  QImage frame;
+  explicit SceneCanvas(QWidget *parent) : QWidget(parent) {
+    setObjectName("visualCanvas");
+    setMinimumSize(240, 180);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setAttribute(Qt::WA_OpaquePaintEvent);
   }
-  return image;
-}
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.fillRect(rect(), QColor("#070b16"));
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (!frame.isNull())
+      p.drawImage(rect(), frame);
+  }
+};
+} // namespace
 Visualizer::Visualizer(AudioEngine &a, bool ambient, QWidget *parent,
-                       Library *library)
-    : QWidget(parent, Qt::Window), audio(a), independent(ambient) {
+                       Library *db)
+    : QWidget(parent, Qt::Window), audio(a), independent(ambient), library(db) {
   setAttribute(Qt::WA_DeleteOnClose);
   setWindowTitle(ambient ? "Ambient · Gene’s Jukebox"
                          : "Music Responsive · Gene’s Jukebox");
-  resize(1000, 650);
+  setObjectName("visualizerWindow");
+  resize(1120, 780);
+  if (library) {
+    const auto saved =
+        library->setting(independent ? "ambientScene" : "reactiveScene")
+            .toObject();
+    if (!saved.isEmpty())
+      config = SceneConfig::fromJson(saved);
+    else
+      config.seed = QRandomGenerator::global()->generate();
+  }
+  setStyleSheet(
+      "#visualizerWindow { background:#090e1c; color:#e9edf8; }"
+      "#visualControls { background:#131c2e; color:#e9edf8; }"
+      "#visualControls QLabel, #visualControls QCheckBox { color:#d5def1; }"
+      "#visualControls QComboBox, #visualControls QDoubleSpinBox, "
+      "#visualControls QPushButton, #visualReveal { color:#e9edf8; "
+      "background:#243149; "
+      "border:1px solid #435271; border-radius:5px; padding:5px 8px; }"
+      "#visualControls QPushButton:disabled { color:#79869c; }"
+      "#visualControls QComboBox QAbstractItemView { color:#e9edf8; "
+      "background:#243149; selection-background-color:#416b9d; }"
+      "#visualControls QCheckBox { spacing:6px; }"
+      "#visualControls QCheckBox::indicator:unchecked { background:#293955; "
+      "border:1px solid #8b9fbc; border-radius:3px; }");
   auto layout = new QVBoxLayout(this);
-  controls = new QWidget;
-  auto bar = new QHBoxLayout(controls);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(0);
+  canvas = new SceneCanvas(this);
+  canvas->installEventFilter(this);
+  layout->addWidget(canvas, 1);
+  reveal = new QPushButton("Controls · H", canvas);
+  reveal->setObjectName("visualReveal");
+  reveal->setToolTip(
+      "Show or hide controls (H). F toggles fullscreen; Escape returns.");
+  reveal->adjustSize();
+  connect(reveal, &QPushButton::clicked, this,
+          [this] { showControls(controls->isHidden()); });
+  controls = new QWidget(this);
+  controls->setObjectName("visualControls");
+  auto footer = new QVBoxLayout(controls);
+  footer->setContentsMargins(12, 8, 12, 8);
+  footer->setSpacing(0);
+  auto title = new QLabel(independent ? "AMBIENT  ·  Independent motion"
+                                      : "MUSIC RESPONSIVE  ·  Local audio");
+  title->setObjectName("visualMode");
+  footer->addWidget(title);
+  auto options = new QWidget;
+  auto bar = new WrapLayout(options);
+  bar->setContentsMargins(0, 8, 0, 8);
+  footer->addWidget(options);
   auto scene = new QComboBox;
-  scene->addItems({"Aurora", "Kaleidoscope", "Fireflies"});
+  scene->setObjectName("visualScene");
+  scene->setAccessibleName("Visual scene");
+  for (int id : {3, 4, 5, 0, 1, 2})
+    scene->addItem(sceneName(id), id);
+  scene->setCurrentIndex(scene->findData(config.scene));
   bar->addWidget(scene);
   auto palette = new QComboBox;
-  palette->addItems({"Emerald & gold", "Violet", "Ember"});
+  palette->setObjectName("visualPalette");
+  palette->setAccessibleName("Scene palette");
+  palette->addItems(scenePalettes(config.scene));
+  palette->setCurrentIndex(config.palette);
   bar->addWidget(palette);
+  auto mood = new QComboBox;
+  mood->setObjectName("visualMood");
+  mood->setAccessibleName("Intensity preset");
+  mood->addItems({"Calm", "Balanced", "Dramatic", "Custom intensity"});
+  bar->addWidget(mood);
   auto speed = new QDoubleSpinBox;
+  speed->setObjectName("visualSpeed");
+  speed->setAccessibleName("Animation speed");
   speed->setRange(.1, 3);
-  speed->setValue(1);
+  speed->setSingleStep(.1);
+  speed->setValue(config.speed);
   speed->setPrefix("Speed ");
   bar->addWidget(speed);
   auto intensity = new QDoubleSpinBox;
+  intensity->setObjectName("visualIntensity");
+  intensity->setAccessibleName("Visual intensity");
   intensity->setRange(.1, 1);
-  intensity->setSingleStep(.1);
-  intensity->setValue(.7);
+  intensity->setSingleStep(.05);
+  intensity->setValue(config.intensity);
   intensity->setPrefix("Intensity ");
   bar->addWidget(intensity);
+  auto journey = new QCheckBox("Color journey");
+  journey->setObjectName("visualJourney");
+  journey->setChecked(config.journey);
+  journey->setToolTip(
+      "Slowly evolve the chosen palette. Turn off to keep its colors fixed.");
+  bar->addWidget(journey);
   auto reduced = new QCheckBox("Reduced motion");
+  reduced->setObjectName("visualReduced");
+  reduced->setChecked(config.reduced);
   bar->addWidget(reduced);
   auto screen = new QComboBox;
-  for (auto s : QGuiApplication::screens())
-    screen->addItem(s->name());
+  screen->setObjectName("visualScreen");
+  screen->setAccessibleName("Display");
   bar->addWidget(screen);
-  auto full = new QPushButton("Full Screen");
+  auto refreshScreens = [this, screen] {
+    const QSignalBlocker blocked(screen);
+    QScreen *selected = screen->currentData().value<QScreen *>();
+    screen->clear();
+    int index = 0;
+    for (auto s : QGuiApplication::screens()) {
+      screen->addItem(QString("Display %1 · %2").arg(++index).arg(s->name()),
+                      QVariant::fromValue(s));
+      if (s == selected || (!selected && s == this->screen()))
+        screen->setCurrentIndex(index - 1);
+    }
+  };
+  refreshScreens();
+  connect(qApp, &QGuiApplication::screenAdded, this,
+          [refreshScreens](QScreen *) { refreshScreens(); });
+  connect(qApp, &QGuiApplication::screenRemoved, this,
+          [this, refreshScreens](QScreen *) {
+            refreshScreens();
+            if (!isFullScreen() && this->screen()) {
+              const auto area = this->screen()->availableGeometry();
+              if (!area.intersects(frameGeometry()))
+                move(area.topLeft() + QPoint(30, 30));
+            }
+          });
+  auto full = new QPushButton("Full Screen · F");
+  full->setObjectName("visualFullscreen");
   bar->addWidget(full);
-  layout->addWidget(controls);
+  connect(full, &QPushButton::clicked, this, [this] { toggleFullScreen(); });
+  connect(screen, &QComboBox::currentIndexChanged, this, [this, screen](int) {
+    auto selected = screen->currentData().value<QScreen *>();
+    if (!selected || !QGuiApplication::screens().contains(selected))
+      return;
+    setScreen(selected);
+    if (!isFullScreen())
+      move(selected->availableGeometry().topLeft() + QPoint(30, 30));
+  });
+  auto updateMood = [=, this] {
+    int preset = std::abs(config.intensity - .35) < .001  ? 0
+                 : std::abs(config.intensity - .7) < .001 ? 1
+                 : std::abs(config.intensity - 1) < .001  ? 2
+                                                          : 3;
+    const QSignalBlocker block(mood);
+    mood->setCurrentIndex(preset);
+  };
+  updateMood();
+  auto changed = [this] {
+    persist();
+    drawFrame();
+  };
+  connect(scene, &QComboBox::currentIndexChanged, this, [=, this](int) {
+    config.scene = scene->currentData().toInt();
+    config.palette = 0;
+    {
+      QSignalBlocker block(palette);
+      palette->clear();
+      palette->addItems(scenePalettes(config.scene));
+      palette->setCurrentIndex(0);
+    }
+    fitControls();
+    changed();
+  });
+  connect(palette, &QComboBox::currentIndexChanged, this, [=, this](int n) {
+    config.palette = n;
+    changed();
+  });
+  connect(speed, &QDoubleSpinBox::valueChanged, this, [=, this](double n) {
+    config.speed = n;
+    changed();
+  });
+  connect(intensity, &QDoubleSpinBox::valueChanged, this, [=, this](double n) {
+    config.intensity = n;
+    updateMood();
+    changed();
+  });
+  connect(mood, &QComboBox::currentIndexChanged, this, [intensity](int n) {
+    if (n < 3)
+      intensity->setValue(std::array<double, 3>{.35, .7, 1}[size_t(n)]);
+  });
+  connect(journey, &QCheckBox::toggled, this, [=, this](bool n) {
+    config.journey = n;
+    changed();
+  });
+  connect(reduced, &QCheckBox::toggled, this, [=, this](bool n) {
+    config.reduced = n;
+    timer.setInterval(n ? 67 : 33);
+    changed();
+  });
   if (library) {
     auto favorites = new QWidget;
-    auto row = new QHBoxLayout(favorites);
+    auto row = new WrapLayout(favorites);
+    row->setContentsMargins(0, 2, 0, 6);
     auto presets = new QComboBox;
+    presets->setObjectName("visualFavorites");
+    presets->setAccessibleName("Favorite visual presets");
     presets->addItem("Favorite presets");
-    auto saved = library->setting("visualPresets").toObject();
-    for (auto it = saved.begin(); it != saved.end(); ++it)
-      presets->addItem(it.key());
+    presets->addItems(alphabeticallySorted(
+        library->setting("visualPresets").toObject().keys()));
     auto save = new QPushButton("Save Favorite…");
+    save->setObjectName("saveVisualFavorite");
     auto remove = new QPushButton("Remove Favorite");
+    remove->setObjectName("removeVisualFavorite");
+    save->setEnabled(!library->readOnly());
+    remove->setEnabled(false);
     row->addWidget(presets);
     row->addWidget(save);
     row->addWidget(remove);
-    row->addStretch();
-    layout->addWidget(favorites);
+    footer->addWidget(favorites);
+    connect(presets, &QComboBox::currentIndexChanged, this, [=, this](int n) {
+      remove->setEnabled(n > 0 && !library->readOnly());
+      if (n <= 0)
+        return;
+      config = SceneConfig::fromJson(library->setting("visualPresets")
+                                         .toObject()
+                                         .value(presets->currentText())
+                                         .toObject());
+      const QSignalBlocker a(scene), b(palette), c(speed), d(intensity),
+          e(journey), f(reduced);
+      scene->setCurrentIndex(scene->findData(config.scene));
+      palette->clear();
+      palette->addItems(scenePalettes(config.scene));
+      palette->setCurrentIndex(config.palette);
+      speed->setValue(config.speed);
+      intensity->setValue(config.intensity);
+      journey->setChecked(config.journey);
+      reduced->setChecked(config.reduced);
+      fitControls();
+      timer.setInterval(config.reduced ? 67 : 33);
+      updateMood();
+      changed();
+    });
     connect(save, &QPushButton::clicked, this, [=, this] {
       bool ok = false;
       auto name = QInputDialog::getText(this, "Save Visual Favorite", "Name",
@@ -181,77 +265,176 @@ Visualizer::Visualizer(AudioEngine &a, bool ambient, QWidget *parent,
                       .trimmed();
       if (!ok || name.isEmpty())
         return;
-      auto values = library->setting("visualPresets").toObject();
-      values[name] = QJsonObject{{"scene", config.scene},
-                                 {"palette", config.palette},
-                                 {"speed", config.speed},
-                                 {"intensity", config.intensity},
-                                 {"reduced", config.reduced}};
-      library->setSetting("visualPresets", values);
-      if (presets->findText(name) < 0)
-        presets->addItem(name);
-      presets->setCurrentText(name);
+      try {
+        auto values = library->setting("visualPresets").toObject();
+        values[name] = config.json();
+        library->setSetting("visualPresets", values);
+        if (presets->findText(name) < 0) {
+          QSignalBlocker block(presets);
+          int at = 1;
+          while (at < presets->count() && alphabeticalKey(presets->itemText(
+                                              at)) <= alphabeticalKey(name))
+            ++at;
+          presets->insertItem(at, name);
+        }
+        presets->setCurrentText(name);
+      } catch (const std::exception &e) {
+        QMessageBox::warning(this, "Cannot Save Favorite",
+                             QString::fromUtf8(e.what()));
+      }
     });
-    connect(presets, &QComboBox::currentIndexChanged, this,
-            [=, this](int index) {
-              if (index <= 0)
-                return;
-              auto value = library->setting("visualPresets")
-                               .toObject()[presets->currentText()]
-                               .toObject();
-              scene->setCurrentIndex(value["scene"].toInt());
-              palette->setCurrentIndex(value["palette"].toInt());
-              speed->setValue(value["speed"].toDouble(1));
-              intensity->setValue(value["intensity"].toDouble(.7));
-              reduced->setChecked(value["reduced"].toBool());
-            });
-    connect(remove, &QPushButton::clicked, this, [=] {
+    connect(remove, &QPushButton::clicked, this, [=, this] {
       if (presets->currentIndex() <= 0)
         return;
-      auto values = library->setting("visualPresets").toObject();
-      values.remove(presets->currentText());
-      library->setSetting("visualPresets", values);
-      presets->removeItem(presets->currentIndex());
+      try {
+        auto values = library->setting("visualPresets").toObject();
+        values.remove(presets->currentText());
+        library->setSetting("visualPresets", values);
+        presets->removeItem(presets->currentIndex());
+      } catch (const std::exception &e) {
+        QMessageBox::warning(this, "Cannot Remove Favorite",
+                             QString::fromUtf8(e.what()));
+      }
     });
   }
-  layout->addStretch();
-  connect(scene, &QComboBox::currentIndexChanged, this,
-          [=, this](int n) { config.scene = n; });
-  connect(palette, &QComboBox::currentIndexChanged, this,
-          [=, this](int n) { config.palette = n; });
-  connect(speed, &QDoubleSpinBox::valueChanged, this,
-          [=, this](double n) { config.speed = n; });
-  connect(intensity, &QDoubleSpinBox::valueChanged, this,
-          [=, this](double n) { config.intensity = n; });
-  connect(reduced, &QCheckBox::toggled, this,
-          [=, this](bool n) { config.reduced = n; });
-  connect(full, &QPushButton::clicked, this, [=, this] {
-    auto screens = QGuiApplication::screens();
-    if (screen->currentIndex() < screens.size())
-      setScreen(screens[screen->currentIndex()]);
-    isFullScreen() ? showNormal() : showFullScreen();
-  });
+  layout->addWidget(controls);
+  auto hideShortcut = new QShortcut(QKeySequence("H"), this);
+  connect(hideShortcut, &QShortcut::activated, this,
+          [this] { showControls(controls->isHidden()); });
+  auto fullShortcut = new QShortcut(QKeySequence("F"), this);
+  connect(fullShortcut, &QShortcut::activated, this,
+          [this] { toggleFullScreen(); });
   connect(&timer, &QTimer::timeout, this, [this] {
     if (!independent && !audio.playing()) {
       close();
       return;
     }
-    update();
+    drawFrame();
   });
   clock.start();
-  timer.start(33);
+  timer.start(config.reduced ? 67 : 33);
+  fitControls();
+  showControls(true);
 }
-void Visualizer::paintEvent(QPaintEvent *) {
-  QPainter p(this);
-  p.drawImage(rect(), renderScene(size(), clock.elapsed() / 1000.0, config,
-                                  independent ? 0 : audio.energy(), independent,
-                                  independent ? std::array<float, 3>{}
-                                              : audio.visualFeatures()));
+void Visualizer::fitControls() {
+  if (!controls)
+    return;
+  // Stylesheet widgets do not consistently inherit later font changes on Cocoa.
+  for (auto child : controls->findChildren<QWidget *>())
+    child->setFont(font());
+  reveal->setFont(font());
+  for (auto combo : controls->findChildren<QComboBox *>()) {
+    int width = 0;
+    for (int i = 0; i < combo->count(); ++i)
+      width = qMax(width,
+                   combo->fontMetrics().horizontalAdvance(combo->itemText(i)));
+    combo->setMinimumWidth(width + 48);
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+  }
+  for (auto box : controls->findChildren<QCheckBox *>()) {
+    box->setMinimumWidth(box->fontMetrics().horizontalAdvance(box->text()) +
+                         40);
+    box->setMinimumHeight(qMax(26, box->fontMetrics().height() + 10));
+  }
+  controls->layout()->invalidate();
+  layout()->invalidate();
+  reveal->adjustSize();
+}
+void Visualizer::persist() {
+  if (!library || library->readOnly())
+    return;
+  try {
+    library->setSetting(independent ? "ambientScene" : "reactiveScene",
+                        config.json());
+  } catch (const std::exception &e) {
+    controls->setToolTip("Could not remember these settings: " +
+                         QString::fromUtf8(e.what()));
+  }
+}
+QImage Visualizer::currentFrame() const {
+  return static_cast<SceneCanvas *>(canvas)->frame;
+}
+void Visualizer::drawFrame() {
+  if (!isVisible() || isMinimized())
+    return;
+  double seconds = clock.nsecsElapsed() / 1e9,
+         dt = std::clamp(seconds - lastTick, 0., .1);
+  // Integrate the animation clock so a speed/reduced-motion change cannot jump
+  // to a completely different point in the scene or its palette journey.
+  const double rate = config.speed * (config.reduced ? .12 : 1);
+  animationTime += qMax(0., seconds - lastTick) * rate;
+  lastTick = seconds;
+  if (!independent) {
+    auto smooth = [dt](double current, double target, double release) {
+      double tau = target > current ? .075 : release;
+      return current + (target - current) * (1 - std::exp(-dt / tau));
+    };
+    smoothedEnergy = smooth(smoothedEnergy, audio.energy(), .38);
+    auto input = audio.visualFeatures();
+    for (size_t i = 0; i < 3; ++i)
+      smoothed[i] = float(smooth(smoothed[i], input[i], i == 2 ? .6 : .32));
+  }
+  auto size = canvas->size() * devicePixelRatioF();
+  size.scale(QSize(renderLimit, renderLimit * 3 / 4), Qt::KeepAspectRatio);
+  QElapsedTimer cost;
+  cost.start();
+  static_cast<SceneCanvas *>(canvas)->frame = renderScene(
+      size, animationTime / rate, config, independent ? 0 : smoothedEnergy,
+      independent, independent ? std::array<float, 3>{} : smoothed);
+  frameMs = cost.nsecsElapsed() / 1e6;
+  if (frameMs > 28) {
+    if (++slowFrames >= 6) {
+      renderLimit = qMax(640, renderLimit - 160);
+      slowFrames = 0;
+    }
+  } else
+    slowFrames = qMax(0, slowFrames - 1);
+  canvas->update();
+}
+void Visualizer::showControls(bool visible) {
+  controls->setVisible(visible);
+  reveal->setText(visible ? "Hide controls · H" : "Controls · H");
+  reveal->adjustSize();
+  reveal->move(qMax(8, canvas->width() - reveal->width() - 14), 14);
+  drawFrame();
+}
+void Visualizer::toggleFullScreen() {
+  isFullScreen() ? showNormal() : showFullScreen();
+}
+void Visualizer::changeEvent(QEvent *event) {
+  QWidget::changeEvent(event);
+  if (event->type() == QEvent::WindowStateChange)
+    showControls(!isFullScreen());
+  if (event->type() == QEvent::FontChange && controls)
+    fitControls();
+}
+bool Visualizer::eventFilter(QObject *target, QEvent *event) {
+  if (target == canvas && event->type() == QEvent::Resize) {
+    reveal->move(qMax(8, canvas->width() - reveal->width() - 14), 14);
+    drawFrame();
+  }
+  if (target == canvas && event->type() == QEvent::MouseButtonDblClick) {
+    toggleFullScreen();
+    return true;
+  }
+  return QWidget::eventFilter(target, event);
 }
 void Visualizer::keyPressEvent(QKeyEvent *e) {
-  if (e->key() == Qt::Key_Escape)
-    close();
+  if (e->key() == Qt::Key_Escape) {
+    if (isFullScreen())
+      showNormal();
+    else
+      close();
+  } else if (e->key() == Qt::Key_H)
+    showControls(controls->isHidden());
+  else if (e->key() == Qt::Key_F)
+    toggleFullScreen();
   else
     QWidget::keyPressEvent(e);
+}
+void Visualizer::closeEvent(QCloseEvent *event) {
+  timer.stop();
+  persist();
+  QWidget::closeEvent(event);
 }
 } // namespace gene

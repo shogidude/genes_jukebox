@@ -334,9 +334,11 @@ QVector<QJsonObject> coverAlbums(Library &db, const QVector<Id> &scope,
         {"trackCount", expectedCount},
         {"tracks", idsJson(ids)}};
   }
-  std::sort(albums.begin(), albums.end(), [](const auto &a, const auto &b) {
-    return fold(a["album"].toString() + a["artist"].toString()) <
-           fold(b["album"].toString() + b["artist"].toString());
+  std::stable_sort(albums.begin(), albums.end(), [](const auto &a, const auto &b) {
+    return std::pair{alphabeticalKey(a["album"].toString()),
+                     alphabeticalKey(a["artist"].toString())} <
+           std::pair{alphabeticalKey(b["album"].toString()),
+                     alphabeticalKey(b["artist"].toString())};
   });
   return albums;
 }

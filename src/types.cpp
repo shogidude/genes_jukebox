@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "types.h"
+#include <algorithm>
 namespace gene {
 QJsonObject Identity::json() const {
   return {{"device", QString::number(device)},
@@ -119,6 +120,21 @@ QString fold(QString s) {
     if (c.category() != QChar::Mark_NonSpacing)
       out += c;
   return out;
+}
+QString alphabeticalKey(QString s) {
+  // Sorting only: search, display text and release/group identities retain articles.
+  s = s.simplified();
+  if (s.startsWith("the ", Qt::CaseInsensitive))
+    s.remove(0, 4);
+  else if (s.startsWith("a ", Qt::CaseInsensitive))
+    s.remove(0, 2);
+  return fold(s);
+}
+QStringList alphabeticallySorted(QStringList names) {
+  std::stable_sort(names.begin(), names.end(), [](const auto &a, const auto &b) {
+    return alphabeticalKey(a) < alphabeticalKey(b);
+  });
+  return names;
 }
 QString timeText(double s) {
   if (!std::isfinite(s) || s < 0)

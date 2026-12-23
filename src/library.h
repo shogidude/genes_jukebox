@@ -95,5 +95,7 @@ private:
   void pushUndo(QString, std::function<void()>);
   void migrate();
   void recomputeHistory();
+  QByteArray readLargeJson(const QVariant &) const;
+  QByteArray writeLargeJson(const QByteArray &, const QVariant &previous);
 };
 } // namespace gene

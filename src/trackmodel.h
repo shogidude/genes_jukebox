@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "library.h"
+#include "queue.h"
 #include <QAbstractTableModel>
 namespace gene {
 class TrackModel : public QAbstractTableModel {
@@ -17,11 +18,14 @@ public:
   Qt::DropActions supportedDragActions() const override {
     return Qt::CopyAction | Qt::MoveAction;
   }
-  void setIds(const QVector<Id> &);
+  void setIds(const QVector<Id> &, const QStringList &keys = {});
+  void setEntries(const QVector<QueueEntry> &);
+  void setPlayback(Id, QString key, bool running, const QHash<Id, int> &queued);
   void invalidate(Id);
   void sort(int, Qt::SortOrder) override;
   Track at(int) const;
   QVector<Id> ids;
+  QStringList keys;
   bool artView = false;
   static QStringList columns();
 signals:
@@ -30,5 +34,11 @@ signals:
 private:
   Library &db;
   mutable QCache<Id, Track> cache{512};
+  QVector<Track> entryRows;
+  bool queueRows = false, playbackRunning = false;
+  Id playingId = -1;
+  QString playingKey;
+  QHash<Id, int> queuedCounts;
+  QHash<Id, QString> libraryKeys;
 };
 } // namespace gene

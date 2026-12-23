@@ -51,6 +51,8 @@ struct ScanItem {
   bool selected = true;
 };
 QString fold(QString);
+QString alphabeticalKey(QString);
+QStringList alphabeticallySorted(QStringList);
 QString timeText(double);
 QString releaseIdentity(const Track &);
 QJsonArray idsJson(const QVector<Id> &);

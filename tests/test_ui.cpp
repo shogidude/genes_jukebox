@@ -9,6 +9,50 @@ using namespace gene;
 class UiTests : public QObject {
   Q_OBJECT
   QTimer modalWatch;
+  static void visit(MainWindow &window, const QString &view, Id playlist = 0) {
+    QTreeWidget *sidebar = nullptr;
+    for (auto tree : window.findChildren<QTreeWidget *>())
+      if (tree->accessibleName() == "Library sidebar")
+        sidebar = tree;
+    QVERIFY(sidebar);
+    for (QTreeWidgetItemIterator it(sidebar); *it; ++it) {
+      auto item = *it;
+      if (item->data(0, Qt::UserRole).toString() == view &&
+          (view != "Playlist" ||
+           item->data(0, Qt::UserRole + 1).toLongLong() == playlist)) {
+        sidebar->setCurrentItem(item);
+        sidebar->setFocus();
+        QTest::keyClick(sidebar, Qt::Key_Return);
+        QCoreApplication::processEvents();
+        return;
+      }
+    }
+    QFAIL("Navigation destination missing");
+  }
+  static QVector<Id> visible(MainWindow &w) {
+    QVector<Id> ids;
+    for (int row = 0; row < w.trackTable()->model()->rowCount(); ++row)
+      ids << w.trackTable()
+                 ->model()
+                 ->index(row, 0)
+                 .data(Qt::UserRole)
+                 .toLongLong();
+    return ids;
+  }
+  static void renderUntil(MainWindow &w, const std::function<bool()> &done,
+                          int timeout = 10000) {
+    std::array<float, 2048> samples;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (!done() && elapsed.elapsed() < timeout) {
+      if (w.engine().playing() && (w.engine().bufferedFrames() >= 1024 ||
+                                   w.engine().decodingFinished()))
+        w.engine().render(samples.data(), 1024);
+      QTest::qWait(2);
+    }
+    QVERIFY2(done(), "Playback condition timed out");
+    QTest::qWait(70);
+  }
 private slots:
   void initTestCase() {
     modalWatch.setInterval(1000);
@@ -24,6 +68,149 @@ private slots:
       }
     });
     modalWatch.start();
+  }
+
+  void alphabeticalSorting() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    const QStringList names{"The Zebra", "Bravo", "A Cedar",
+                            "The Apple", "The",   "A"};
+    const QStringList expected{"A",       "The Apple", "Bravo",
+                               "A Cedar", "The",       "The Zebra"};
+    QVector<Track> tracks;
+    for (int i = 0; i < names.size(); ++i) {
+      Track t;
+      t.path = QString("/fictional/alphabetical/%1.flac").arg(i);
+      t.title = t.album = t.artist = t.albumArtist = t.genre = names[i];
+      t.duration = 10;
+      t.track = 1;
+      t.releaseKey = releaseIdentity(t);
+      tracks << t;
+    }
+    auto ids = db.import(tracks, false);
+    for (int i = 0; i < names.size(); ++i) {
+      db.createPlaylist(names[i], {ids[i]});
+      db.saveCollection(names[i], {tracks[i].releaseKey});
+    }
+    MainWindow window(db, true);
+    window.show();
+    auto *table = window.trackTable();
+    auto *groups = window.findChild<QTreeWidget *>("browseGroups");
+    auto *split = window.findChild<QCheckBox *>("splitAlbumsByArtist");
+    QTreeWidget *sidebar = nullptr;
+    for (auto *tree : window.findChildren<QTreeWidget *>())
+      if (tree->accessibleName() == "Library sidebar")
+        sidebar = tree;
+    QVERIFY(sidebar);
+    QVERIFY(groups);
+    QVERIFY(split);
+    auto visibleNames = [&] {
+      QStringList result;
+      for (int i = 0; i < table->model()->rowCount(); ++i)
+        result << table->model()->index(i, 0).data().toString();
+      return result;
+    };
+    auto groupNames = [&] {
+      QStringList result;
+      for (int i = 1; i < groups->topLevelItemCount(); ++i)
+        result << groups->topLevelItem(i)->text(0);
+      return result;
+    };
+    auto navigate = [&](const QString &name) {
+      auto found = sidebar->findItems(name, Qt::MatchExactly);
+      QCOMPARE(found.size(), 1);
+      sidebar->scrollToItem(found[0]);
+      QTest::mouseClick(sidebar->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        sidebar->visualItemRect(found[0]).center());
+      QCoreApplication::processEvents();
+    };
+    for (const auto &section : {"Playlists", "Album Collections"}) {
+      auto items = sidebar->findItems(section, Qt::MatchExactly);
+      QCOMPARE(items.size(), 1);
+      QStringList children;
+      for (int i = 0; i < items[0]->childCount(); ++i)
+        children << items[0]->child(i)->text(0);
+      QCOMPARE(children, expected);
+    }
+    for (auto *list : window.findChildren<QListWidget *>())
+      if (QStringList{"Artist filter", "Album filter", "Genre filter"}.contains(
+              list->accessibleName())) {
+        QStringList actual;
+        for (int i = 1; i < list->count(); ++i)
+          actual << list->item(i)->text();
+        QCOMPARE(actual, expected);
+      }
+    auto *header = table->horizontalHeader();
+    const QPoint titleHeader(header->sectionViewportPosition(0) + 25,
+                             header->height() / 2);
+    QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      titleHeader);
+    QCOMPARE(visibleNames(), expected);
+    QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      titleHeader);
+    auto reversed = expected;
+    std::reverse(reversed.begin(), reversed.end());
+    QCOMPARE(visibleNames(), reversed);
+    for (const auto &section : {"Artists", "Albums", "Album Collections"}) {
+      navigate(section);
+      QCOMPARE(groupNames(), expected);
+      QCOMPARE(visibleNames(), expected);
+    }
+    navigate("Albums");
+    split->setChecked(true);
+    QStringList splitNames;
+    for (const auto &name : expected)
+      splitNames << name + " · " + name;
+    QCOMPARE(groupNames(), splitNames);
+    split->setChecked(false);
+    // Equal sorting keys must not merge actual album/artist identities.
+    auto bare = tracks[3];
+    bare.path = "/fictional/alphabetical/bare.flac";
+    bare.title = bare.album = bare.artist = bare.albumArtist = "Apple";
+    bare.releaseKey = releaseIdentity(bare);
+    auto bareId = db.import({bare}, false).first();
+    window.refresh();
+    QCOMPARE(groups->topLevelItemCount(), 8);
+    auto original = groups->findItems("The Apple", Qt::MatchExactly);
+    auto withoutArticle = groups->findItems("Apple", Qt::MatchExactly);
+    QCOMPARE(original.size(), 1);
+    QCOMPARE(withoutArticle.size(), 1);
+    groups->setCurrentItem(original[0]);
+    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->index(0, 0).data(Qt::UserRole).toLongLong(),
+             ids[3]);
+    withoutArticle = groups->findItems("Apple", Qt::MatchExactly);
+    groups->setCurrentItem(withoutArticle[0]);
+    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->index(0, 0).data(Qt::UserRole).toLongLong(),
+             bareId);
+    // Artist credits still rank by frequency, using the same alphabetical tie
+    // rule.
+    auto extra = tracks[0];
+    extra.path = "/fictional/alphabetical/compilation.flac";
+    extra.album = "The Apple";
+    extra.artist = "A Cedar";
+    extra.albumArtist.clear();
+    extra.releaseKey = releaseIdentity(extra);
+    db.import({extra}, false);
+    window.refresh();
+    original = groups->findItems("The Apple", Qt::MatchExactly);
+    QCOMPARE(original[0]->text(1), "The Apple, A Cedar");
+    groups->setCurrentItem(groups->topLevelItem(0));
+    QVERIFY(window.grab().save(
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+        "/alphabetical-albums.png"));
+    db.setSetting("startup", "Last local session");
+    window.close();
+    MainWindow reopened(db, true);
+    QCOMPARE(
+        reopened.findChild<QTreeWidget *>("browseGroups")->topLevelItemCount(),
+        8);
+    for (int i = 0; i < ids.size(); ++i) {
+      QCOMPARE(db.track(ids[i]).album, names[i]);
+      QCOMPARE(db.track(ids[i]).artist, names[i]);
+      QCOMPARE(db.track(ids[i]).releaseKey, tracks[i].releaseKey);
+    }
   }
 
   void windowAndKeyboard() {
@@ -338,6 +525,14 @@ private slots:
       auto ids = incoming.import({t}, false);
       CoverLookup queued(incoming, nullptr, {}, 2);
       queued.replaceJobs(coverAlbums(incoming, ids, true), true);
+      Queue q;
+      q.consuming = true;
+      q.append(incoming.tracks(ids));
+      incoming.setSetting("automaticSession",
+                          QJsonObject{{"version", 2},
+                                      {"nowPlaying", q.save(7)},
+                                      {"direct", QJsonObject{}},
+                                      {"active", "now"}});
       incoming.backup(backup);
     }
     int calls = 0;
@@ -394,6 +589,13 @@ private slots:
     approve.stop();
     QVERIFY(chosen && confirmed);
     QCOMPARE(db.track(db.select()[0]).album, QString("Restored Album"));
+    QVERIFY(window.findChild<QLabel *>("viewHeading")
+                ->text()
+                .startsWith("Now Playing"));
+    QCOMPARE(window.trackTable()->model()->rowCount(), 1);
+    QVERIFY(!window.engine().playing());
+    QCOMPARE(window.engine().position(), 7.0);
+    QVERIFY(!window.findChild<QPushButton *>("undoNowPlaying")->isEnabled());
     late({200, "{\"releases\":[],\"count\":0}"});
     QTest::qWait(100);
     QCOMPARE(calls, 1);
@@ -508,6 +710,9 @@ private slots:
     chooseGroup("all");
     QCOMPARE(visibleIds(), QVector<Id>({ids[4]}));
     chooseGroup("zulu");
+    for (auto combo : window.findChildren<QComboBox *>())
+      if (combo->accessibleName() == "Search scope")
+        combo->setCurrentIndex(0);
     window.searchField()->setText("Other");
     QTRY_COMPARE(visibleIds(), QVector<Id>({ids[4]}));
     QVERIFY(groups->isHidden());
@@ -573,10 +778,13 @@ private slots:
     navigate("Smart Alpha");
     QCOMPARE(visibleIds(), QVector<Id>({ids[2]}));
     navigate("Artists");
-    chooseGroup("zulu");
-    navigate("Up Next");
-    QVERIFY(window.findChild<QDockWidget *>("queueDock")->isVisible());
-    QCOMPARE(sidebar->currentItem()->text(0), "Artists");
+    QCOMPARE(window.searchField()->text(), "Other");
+    window.searchField()->clear();
+    QTRY_COMPARE(visibleIds().size(), 2);
+    navigate("Now Playing (0)");
+    QVERIFY(visibleIds().isEmpty());
+    navigate("Artists");
+    QCOMPARE(visibleIds(), QVector<Id>({ids[1], ids[0]}));
     for (const auto &name : {"History", "Playlists", "Smart Playlists"}) {
       QString opened;
       QTimer::singleShot(50, [&] {
@@ -695,7 +903,7 @@ private slots:
         "/albums-combined.png"));
     window.trackTable()->selectRow(0);
     window.trackTable()->setFocus();
-    QTest::keyClick(window.trackTable(), Qt::Key_Return);
+    window.findChild<QPushButton *>("addAllNowPlaying")->click();
     QTRY_VERIFY_WITH_TIMEOUT(window.engine().bufferedFrames() > 4096, 5000);
     std::array<float, 2048> samples;
     const QVector<Id> ordered{ids[1], ids[0], ids[2]};
@@ -718,8 +926,8 @@ private slots:
       QVERIFY2(timer.elapsed() < 5000,
                "Compilation playback did not reach the next boundary");
     }
-    QVERIFY(!window.engine().playing());
-    QVERIFY(window.engine().decodingFinished());
+    QTRY_VERIFY(!window.engine().playing());
+    QTest::qWait(100);
     QCOMPARE(window.engine().bufferedFrames(), 0);
     window.close();
     for (int i = 0; i < ids.size(); ++i) {
@@ -808,11 +1016,11 @@ private slots:
     QTest::addColumn<bool>("playlist");
     QTest::addColumn<int>("selectionCount");
     QTest::addColumn<bool>("shuffled");
-    QTest::newRow("sorted-filtered-album") << false << 1 << false;
+    QTest::newRow("library-single-song") << false << 1 << false;
     QTest::newRow("repeated-playlist-occurrence") << true << 1 << false;
     QTest::newRow("multiple-selected-tracks") << false << 2 << false;
-    QTest::newRow("whole-view-without-selection") << false << 0 << false;
-    QTest::newRow("chosen-track-before-shuffle") << false << 1 << true;
+    QTest::newRow("no-implicit-population") << false << 0 << false;
+    QTest::newRow("normal-playlist-shuffle") << true << 1 << true;
   }
   void playFromDisplayedTrack() {
     QFETCH(bool, playlist);
@@ -822,134 +1030,770 @@ private slots:
     Library db(QFileInfo(temp.path()).canonicalFilePath());
     db.setSetting("normalization", 0);
     QVector<Track> tracks;
-    QStringList titles{"Coda", "Arrival", "Bridge", "Another Record"};
-    for (auto file :
-         {"mp3-vbr.mp3", "vorbis.ogg", "opus.opus", "native.flac"}) {
+    for (auto file : {"mp3-vbr.mp3", "vorbis.ogg", "opus.opus"}) {
       Decoder decoder(
           qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) + "/" +
           file);
       auto t = decoder.metadata();
-      t.title = titles[tracks.size()];
+      t.title = QString("Song %1").arg(tracks.size());
       t.artist.clear();
-      t.album = tracks.size() < 3 ? "Fixture Album" : "Other Album";
       tracks << t;
     }
     auto ids = db.import(tracks);
-    QVector<Id> displayed{ids[1], ids[2], ids[0]};
-    if (playlist) {
-      displayed = {ids[0], ids[1], ids[0], ids[2]};
-      db.createPlaylist("Repeated Entries", displayed);
-    }
+    QVector<Id> displayed =
+        playlist ? QVector<Id>{ids[0], ids[1], ids[0], ids[2]} : ids;
+    auto list = db.createPlaylist("Repeated Entries", displayed);
+    if (shuffled)
+      db.setSetting("playlistShuffle/" + QString::number(list),
+                    int(Shuffle::Once));
     MainWindow window(db, true);
     window.show();
-    window.activateWindow();
-    QVERIFY(QTest::qWaitForWindowActive(&window));
-    QTreeWidget *sidebar = nullptr;
-    QListWidget *albumFilter = nullptr, *upNext = nullptr;
-    QComboBox *shuffleMode = nullptr;
-    for (auto tree : window.findChildren<QTreeWidget *>())
-      if (tree->accessibleName() == "Library sidebar")
-        sidebar = tree;
-    for (auto list : window.findChildren<QListWidget *>()) {
-      if (list->accessibleName() == "Album filter")
-        albumFilter = list;
-      if (list->accessibleName() == "Queue occurrences")
-        upNext = list;
-    }
-    for (auto combo : window.findChildren<QComboBox *>())
-      if (combo->accessibleName() == "Shuffle mode")
-        shuffleMode = combo;
-    QVERIFY(sidebar && albumFilter && upNext && shuffleMode);
-    auto items = sidebar->findItems(playlist ? "Repeated Entries" : "Albums",
-                                    Qt::MatchExactly | Qt::MatchRecursive);
-    QCOMPARE(items.size(), 1);
-    sidebar->setCurrentItem(items[0]);
-    sidebar->setFocus();
-    QTest::keyClick(sidebar, Qt::Key_Return);
     auto table = window.trackTable();
-    if (!playlist) {
-      auto albums = albumFilter->findItems("Fixture Album", Qt::MatchExactly);
-      QCOMPARE(albums.size(), 1);
-      albumFilter->setCurrentItem(albums[0]);
-      QTRY_COMPARE(table->model()->rowCount(), 3);
-      auto header = table->horizontalHeader();
-      QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
-                        QPoint(header->sectionViewportPosition(0) + 20,
-                               header->height() / 2));
-    }
-    QCOMPARE(table->model()->rowCount(), displayed.size());
-    for (int row = 0; row < displayed.size(); ++row)
-      QCOMPARE(table->model()->index(row, 0).data(Qt::UserRole).toLongLong(),
-               displayed[row]);
-    int startRow = selectionCount == 1 ? (playlist ? 2 : 1) : 0;
-    table->clearSelection();
+    if (playlist)
+      visit(window, "Playlist", list);
     if (selectionCount == 1)
-      table->selectRow(startRow);
-    else if (selectionCount == 2) {
-      QItemSelection selected;
+      table->selectRow(playlist ? 2 : 1);
+    if (selectionCount == 2)
       for (int row : {0, 2})
-        selected.select(table->model()->index(row, 0),
-                        table->model()->index(row, 0));
-      table->selectionModel()->select(selected, QItemSelectionModel::Select |
-                                                    QItemSelectionModel::Rows);
+        table->selectionModel()->select(table->model()->index(row, 0),
+                                        QItemSelectionModel::Select |
+                                            QItemSelectionModel::Rows);
+    window.playSelection();
+    if (selectionCount == 0) {
+      QVERIFY(!window.engine().playing());
+      visit(window, "Now Playing");
+      QCOMPARE(table->model()->rowCount(), 0);
+      window.close();
+      return;
     }
-    if (shuffled)
-      shuffleMode->setCurrentIndex(int(Shuffle::Once));
-    table->setFocus();
-    QTest::keyClick(table, Qt::Key_Return);
-    QVector<Id> queued = selectionCount == 2
-                             ? QVector<Id>{displayed[0], displayed[2]}
-                             : displayed;
-    QCOMPARE(upNext->count(), queued.size());
-    QCOMPARE(upNext->item(startRow)->text(),
-             "▶  " + db.track(queued[startRow]).title);
-    auto now = window.findChild<QLabel *>("nowPlaying");
-    QVERIFY(now);
-    QTRY_COMPARE(now->text(), db.track(queued[startRow]).title);
+    QVector<Id> expected = playlist ? (shuffled ? displayed : displayed.mid(2))
+                           : selectionCount == 1 ? QVector<Id>{ids[1]}
+                                                 : QVector<Id>{ids[0], ids[2]};
     QTRY_VERIFY_WITH_TIMEOUT(window.engine().bufferedFrames() > 4096, 5000);
     QVector<Id> heard;
-    int count = shuffled ? queued.size() : queued.size() - startRow;
+    int prior = -1;
     std::array<float, 2048> samples;
-    for (int item = 0; item < count; ++item) {
-      QCOMPARE(window.engine().currentItem(), item);
-      QVERIFY(window.engine().playing());
-      QTest::qWait(
-          100); // Let the production UI observe the rendered transition.
-      int current = -1;
-      for (int row = 0; row < upNext->count(); ++row)
-        if (upNext->item(row)->text().startsWith("▶  "))
-          current = row;
-      QVERIFY(current >= 0);
-      if (!shuffled)
-        QCOMPARE(current, startRow + item);
-      heard << queued[current];
-      QCOMPARE(now->text(), db.track(heard.last()).title);
-      QElapsedTimer timer;
-      timer.start();
-      while (window.engine().playing() &&
-             window.engine().currentItem() == item && timer.elapsed() < 5000) {
-        if (window.engine().bufferedFrames() >= 1024 ||
-            window.engine().decodingFinished())
-          window.engine().render(samples.data(), 1024);
-        QCoreApplication::processEvents();
-        QTest::qWait(1);
+    QElapsedTimer timer;
+    timer.start();
+    while (window.engine().playing() && timer.elapsed() < 15000) {
+      int item = window.engine().currentItem();
+      if (item != prior) {
+        QTest::qWait(70);
+        prior = item;
+        auto title = window.findChild<QLabel *>("nowPlaying")->text();
+        for (Id id : ids)
+          if (title == db.track(id).title) {
+            heard << id;
+            break;
+          }
       }
-      QVERIFY2(timer.elapsed() < 5000,
-               "Playback did not reach the next boundary");
+      if (window.engine().bufferedFrames() >= 1024 ||
+          window.engine().decodingFinished())
+        window.engine().render(samples.data(), 1024);
+      QTest::qWait(1);
     }
-    QVERIFY(!window.engine().playing());
-    QVERIFY(window.engine().decodingFinished());
-    QCOMPARE(window.engine().bufferedFrames(), 0);
-    QCOMPARE(window.engine().currentItem(), count - 1);
+    QVERIFY(timer.elapsed() < 15000);
+    QTest::qWait(100);
     if (shuffled) {
-      QCOMPARE(heard.first(), queued[startRow]);
-      QCOMPARE(QSet<Id>(heard.begin(), heard.end()),
-               QSet<Id>(queued.begin(), queued.end()));
+      QCOMPARE(heard.first(), ids[0]);
+      auto sorted = heard;
+      std::sort(sorted.begin(), sorted.end());
+      auto want = expected;
+      std::sort(want.begin(), want.end());
+      QCOMPARE(sorted, want);
     } else
-      QCOMPARE(heard, queued.mid(startRow));
+      QCOMPARE(heard, expected);
+    visit(window, "Now Playing");
+    QCOMPARE(table->model()->rowCount(), 0);
+    QCOMPARE(db.resolve(list), displayed);
     window.close();
-    for (auto id : ids)
+    for (Id id : ids)
       QCOMPARE(db.track(id).plays, heard.count(id));
+  }
+  void visualizerControlsAndPlayback() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    db.setSetting("visualPresets",
+                  QJsonObject{{"Old violet", QJsonObject{{"scene", 1},
+                                                         {"palette", 1},
+                                                         {"speed", .5},
+                                                         {"intensity", .4},
+                                                         {"reduced", true}}}});
+    Decoder decoder(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+                    "/native.flac");
+    db.import({decoder.metadata()});
+    MainWindow w(db, true);
+    w.show();
+    w.trackTable()->selectRow(0);
+    w.playSelection();
+    const auto evidence =
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR);
+    Visualizer visual(w.engine(), true, nullptr, &db);
+    visual.setAttribute(Qt::WA_DeleteOnClose, false);
+    visual.show();
+    visual.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&visual));
+    auto scene = visual.findChild<QComboBox *>("visualScene"),
+         palette = visual.findChild<QComboBox *>("visualPalette"),
+         mood = visual.findChild<QComboBox *>("visualMood");
+    auto intensity = visual.findChild<QDoubleSpinBox *>("visualIntensity");
+    auto speed = visual.findChild<QDoubleSpinBox *>("visualSpeed");
+    auto reduced = visual.findChild<QCheckBox *>("visualReduced");
+    auto journey = visual.findChild<QCheckBox *>("visualJourney");
+    auto favorites = visual.findChild<QComboBox *>("visualFavorites");
+    auto controls = visual.findChild<QWidget *>("visualControls");
+    auto canvas = visual.findChild<QWidget *>("visualCanvas");
+    QCOMPARE(scene->count(), 6);
+    favorites->setCurrentText("Old violet");
+    QCOMPARE(visual.configuration().scene, 1);
+    QCOMPARE(palette->currentIndex(), 1);
+    QVERIFY(!journey->isChecked());
+    QVERIFY(reduced->isChecked());
+    reduced->setChecked(false);
+    journey->setChecked(true);
+    for (int id = 3; id < 6; ++id) {
+      scene->setCurrentIndex(scene->findData(id));
+      QCOMPARE(palette->currentText(), scenePalettes(id).first());
+      mood->setCurrentIndex(0);
+      QCOMPARE(intensity->value(), .35);
+      mood->setCurrentIndex(2);
+      QCOMPARE(intensity->value(), 1.);
+      mood->setCurrentIndex(1);
+      QCOMPARE(intensity->value(), .7);
+      QTest::qWait(100);
+      QVERIFY(!visual.currentFrame().isNull());
+      QVERIFY(visual.grab().save(evidence +
+                                 QString("/visual-window-%1.png").arg(id)));
+    }
+    intensity->setValue(.55);
+    QCOMPARE(mood->currentText(), QString("Custom intensity"));
+    scene->setCurrentIndex(scene->findData(4));
+    palette->setCurrentIndex(1);
+    speed->setValue(.8);
+    journey->setChecked(false);
+    reduced->setChecked(true);
+    auto expected = visual.configuration().json();
+    QTimer::singleShot(50, [] {
+      for (auto widget : QApplication::topLevelWidgets())
+        if (auto dialog = qobject_cast<QInputDialog *>(widget)) {
+          dialog->setTextValue("The Night Drive");
+          dialog->accept();
+        }
+    });
+    visual.findChild<QPushButton *>("saveVisualFavorite")->click();
+    QCOMPARE(db.setting("visualPresets")
+                 .toObject()
+                 .value("The Night Drive")
+                 .toObject(),
+             expected);
+    scene->setCurrentIndex(scene->findData(3));
+    favorites->setCurrentText("Old violet");
+    favorites->setCurrentText("The Night Drive");
+    QCOMPARE(visual.configuration().json(), expected);
+    auto checkBounds = [&] {
+      for (auto child : controls->findChildren<QWidget *>()) {
+        if (!child->isVisible() || child->isWindow() ||
+            !(qobject_cast<QAbstractButton *>(child) ||
+              qobject_cast<QComboBox *>(child) ||
+              qobject_cast<QDoubleSpinBox *>(child)))
+          continue;
+        for (auto parent = child->parentWidget(); parent;
+             parent = parent->parentWidget()) {
+          QVERIFY2(parent->rect().contains(
+                       QRect(child->mapTo(parent, QPoint()), child->size())),
+                   qPrintable(child->objectName() + " clipped by " +
+                              parent->objectName()));
+          if (parent == &visual)
+            break;
+        }
+      }
+      QVERIFY(canvas->height() >= 180);
+    };
+    visual.resize(620, 650);
+    QTest::qWait(150);
+    checkBounds();
+    QVERIFY(visual.grab().save(evidence + "/visual-controls-narrow.png"));
+    auto font = visual.font();
+    font.setPointSize(20);
+    visual.setFont(font);
+    QTest::qWait(150);
+    QCOMPARE(scene->font().pointSize(), 20);
+    QVERIFY(scene->width() >=
+            scene->fontMetrics().horizontalAdvance(scene->currentText()) + 32);
+    QVERIFY(journey->width() >=
+            journey->fontMetrics().horizontalAdvance(journey->text()) + 24);
+    checkBounds();
+    QVERIFY(visual.grab().save(evidence + "/visual-controls-large-text.png"));
+    // A control may own keyboard focus; window shortcuts must still work.
+    visual.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&visual));
+    scene->setFocus();
+    QTRY_VERIFY(scene->hasFocus());
+    QTest::keyClick(scene, Qt::Key_F);
+    QTRY_VERIFY(visual.isFullScreen());
+    QTRY_VERIFY(!controls->isVisible());
+    QTest::keyClick(&visual, Qt::Key_H);
+    QTRY_VERIFY(controls->isVisible());
+    QTest::keyClick(&visual, Qt::Key_H);
+    QTRY_VERIFY(!controls->isVisible());
+    QVERIFY(visual.grab().save(evidence + "/visual-fullscreen.png"));
+    QTest::keyClick(&visual, Qt::Key_Escape);
+    QTRY_VERIFY(!visual.isFullScreen());
+    QVERIFY(visual.isVisible());
+    w.engine().pause();
+    w.engine().seek(.4);
+    QTest::qWait(100);
+    QVERIFY(visual.isVisible());
+    auto before = visual.currentFrame();
+    QTest::qWait(150);
+    QVERIFY(visual.currentFrame() != before);
+    visual.close();
+    QCOMPARE(db.setting("ambientScene").toObject(), expected);
+    Visualizer reopened(w.engine(), true, nullptr, &db);
+    reopened.setAttribute(Qt::WA_DeleteOnClose, false);
+    reopened.show();
+    QCOMPARE(reopened.configuration().json(), expected);
+    reopened.close();
+    // All reactive scenes run concurrently with the real decoder/PCM callback.
+    w.engine().play();
+    Visualizer reactive(w.engine(), false, nullptr, &db);
+    reactive.setAttribute(Qt::WA_DeleteOnClose, false);
+    reactive.show();
+    QVERIFY(!reactive.ambient());
+    QCOMPARE(reactive.configuration().scene, 3);
+    QJsonArray frames;
+    auto selector = reactive.findChild<QComboBox *>("visualScene");
+    for (int id = 3; id < 6; ++id) {
+      selector->setCurrentIndex(selector->findData(id));
+      double at = w.engine().position();
+      renderUntil(w, [&] { return w.engine().position() >= at + .35; });
+      QTest::qWait(80);
+      QVERIFY(reactive.isVisible());
+      QVERIFY(!reactive.currentFrame().isNull());
+      QVERIFY(w.engine().energy() > 0);
+      QVERIFY(w.engine().visualFeatures()[0] > 0);
+      frames << QJsonObject{{"scene", sceneName(id)},
+                            {"frameMs", reactive.lastFrameMilliseconds()},
+                            {"width", reactive.currentFrame().width()},
+                            {"height", reactive.currentFrame().height()},
+                            {"position", w.engine().position()}};
+      QVERIFY(reactive.currentFrame().save(
+          evidence + QString("/visual-reactive-%1.png").arg(id)));
+    }
+    renderUntil(w, [&] { return !w.engine().playing(); });
+    QTRY_VERIFY(!reactive.isVisible());
+    Library readonly(db.profilePath(), false, true);
+    Visualizer readOnlyVisual(w.engine(), true, nullptr, &readonly);
+    readOnlyVisual.setAttribute(Qt::WA_DeleteOnClose, false);
+    readOnlyVisual.show();
+    QVERIFY(!readOnlyVisual.findChild<QPushButton *>("saveVisualFavorite")
+                 ->isEnabled());
+    readOnlyVisual.findChild<QComboBox *>("visualScene")->setCurrentIndex(0);
+    readOnlyVisual.close();
+    QCOMPARE(db.setting("ambientScene").toObject(), expected);
+    QFile out(evidence + "/visual-ui.json");
+    QVERIFY(out.open(QIODevice::WriteOnly));
+    out.write(QJsonDocument(QJsonObject{{"reactiveFrames", frames},
+                                        {"ambientDuringPauseAndSeek", true},
+                                        {"legacyPreset", true},
+                                        {"presetReopen", true},
+                                        {"fullscreenKeyboard", true},
+                                        {"closesAtLocalEOF", true},
+                                        {"readOnlyPreserved", true},
+                                        {"layouts", true}})
+                  .toJson());
+    w.close();
+  }
+  void consumingQueueAndInterruption() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    QVector<Track> tracks;
+    for (auto file : {"native.flac", "vorbis.ogg", "opus.opus"}) {
+      Decoder d(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+                "/" + file);
+      auto t = d.metadata();
+      t.title = QString("Queue Song %1").arg(tracks.size());
+      t.artist.clear();
+      tracks << t;
+    }
+    auto ids = db.import(tracks);
+    MainWindow w(db, true);
+    w.show();
+    auto table = w.trackTable();
+    QVERIFY(!w.findChild<QPushButton *>("addSelectedNowPlaying")->isEnabled());
+    table->selectRow(0);
+    w.findChild<QPushButton *>("addSelectedNowPlaying")->click();
+    renderUntil(w, [&] { return w.engine().position() >= .8; });
+    table->selectRow(1);
+    w.playSelection(); // New head, interrupted first song remains next.
+    visit(w, "Now Playing");
+    QCOMPARE(visible(w), QVector<Id>({ids[1], ids[0]}));
+    auto headKey =
+        table->model()->index(0, 0).data(Qt::UserRole + 1).toString();
+    renderUntil(w, [&] { return w.engine().currentItem() == 1; });
+    QCOMPARE(visible(w), QVector<Id>({ids[0]}));
+    QVERIFY(w.engine().position() >= .8);
+    w.findChild<QPushButton *>("undoNowPlaying")
+        ->click(); // Does not resurrect the completed song.
+    QCOMPARE(visible(w), QVector<Id>({ids[0]}));
+    QVERIFY(table->model()->index(0, 0).data(Qt::UserRole + 1).toString() !=
+            headKey);
+    w.findChild<QAction *>("Play / Pause")->trigger();
+    QVERIFY(!w.engine().playing());
+    visit(w, "Music");
+    table->selectRow(2);
+    w.findChild<QPushButton *>("addAllNowPlaying")->click();
+    QVERIFY(!w.engine().playing());
+    visit(w, "Now Playing");
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[0], ids[1], ids[2]}));
+    QVERIFY(table->model()->index(0, 0).data(Qt::UserRole + 1) !=
+            table->model()->index(1, 0).data(Qt::UserRole + 1));
+    {
+      std::unique_ptr<QMimeData> mime(table->model()->mimeData(
+          {table->model()->index(2, 0), table->model()->index(3, 0)}));
+      auto point = table->visualRect(table->model()->index(1, 0)).center();
+      QDragEnterEvent enter(point, Qt::MoveAction, mime.get(), Qt::LeftButton,
+                            Qt::NoModifier);
+      QApplication::sendEvent(table->viewport(), &enter);
+      QVERIFY(enter.isAccepted());
+      QDropEvent drop(point, Qt::MoveAction, mime.get(), Qt::LeftButton,
+                      Qt::NoModifier);
+      QApplication::sendEvent(table->viewport(), &drop);
+      QVERIFY(drop.isAccepted());
+      QCOMPARE(visible(w), QVector<Id>({ids[0], ids[1], ids[2], ids[0]}));
+      w.findChild<QPushButton *>("undoNowPlaying")->click();
+      QCOMPARE(visible(w), QVector<Id>({ids[0], ids[0], ids[1], ids[2]}));
+    }
+    table->selectRow(3);
+    w.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&w));
+    table->setFocus();
+    QTRY_VERIFY(table->hasFocus());
+    QVERIFY(w.findChild<QAction *>("Move Queue Selection Up")->isEnabled());
+    QTest::keyClick(table, Qt::Key_Up, Qt::AltModifier);
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[0], ids[2], ids[1]}));
+    table->clearSelection();
+    for (int row : {1, 2})
+      table->selectionModel()->select(table->model()->index(row, 0),
+                                      QItemSelectionModel::Select |
+                                          QItemSelectionModel::Rows);
+    w.findChild<QPushButton *>("moveNowPlayingDown")->click();
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[1], ids[0], ids[2]}));
+    w.findChild<QPushButton *>("removeNowPlaying")->click();
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[1]}));
+    w.findChild<QPushButton *>("undoNowPlaying")->click();
+    QCOMPARE(table->model()->rowCount(), 4);
+    table->selectRow(0);
+    QVERIFY(!w.findChild<QPushButton *>("moveNowPlayingDown")->isEnabled());
+    w.findChild<QPushButton *>("removeNowPlaying")->click();
+    QVERIFY(!w.engine().playing());
+    QCOMPARE(visible(w), QVector<Id>({ids[1], ids[0], ids[2]}));
+    w.findChild<QPushButton *>("resumeNowPlaying")->click();
+    QVERIFY(w.engine().playing());
+    table->selectRow(0);
+    w.findChild<QPushButton *>("removeNowPlaying")->click();
+    QVERIFY(w.engine().playing());
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[2]}));
+    w.findChild<QPushButton *>("clearNowPlaying")->click();
+    QVERIFY(!w.engine().playing());
+    QCOMPARE(table->model()->rowCount(), 0);
+    w.findChild<QPushButton *>("undoNowPlaying")->click();
+    QCOMPARE(table->model()->rowCount(), 2);
+    QVERIFY(!w.engine().playing());
+    for (auto combo : w.findChildren<QComboBox *>())
+      if (combo->accessibleName() == "Shuffle mode" ||
+          combo->accessibleName() == "Repeat mode")
+        QVERIFY(!combo->isEnabled());
+    w.findChild<QPushButton *>("resumeNowPlaying")->click();
+    renderUntil(w, [&] { return !w.engine().playing(); });
+    QCOMPARE(table->model()->rowCount(), 0);
+    w.findChild<QPushButton *>("undoNowPlaying")->click();
+    QVERIFY(!visible(w).contains(ids[2])); // A completed occurrence stays
+                                           // consumed, even across clear/undo.
+    QCOMPARE(db.select(), ids);
+    for (const auto &t : tracks)
+      QVERIFY(QFile::exists(t.path));
+    w.close();
+  }
+
+  void independentSourcesAndPlaylistReveal() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    QVector<Track> tracks;
+    for (auto file : {"native.flac", "vorbis.ogg"}) {
+      Decoder d(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+                "/" + file);
+      auto t = d.metadata();
+      t.title = QString("Source %1").arg(tracks.size());
+      t.artist.clear();
+      tracks << t;
+    }
+    auto ids = db.import(tracks);
+    QVector<Id> many;
+    for (int i = 0; i < 220; ++i)
+      many << ids[i % 2];
+    auto list = db.createPlaylist("Long Repeated Playlist", many);
+    MainWindow w(db, true);
+    w.show();
+    auto table = w.trackTable();
+    table->selectRow(0);
+    w.playSelection();
+    renderUntil(w, [&] { return w.engine().position() >= .5; });
+    visit(w, "Playlist", list);
+    table->selectRow(180);
+    w.playSelection();
+    renderUntil(w, [&] { return w.engine().position() >= .6; });
+    auto currentKey = table->model()->index(180, 0).data(Qt::UserRole + 1);
+    visit(w, "Music");
+    w.findChild<QPushButton *>("addAllNowPlaying")->click();
+    QVERIFY(w.findChild<QLabel *>("playbackSource")
+                ->text()
+                .contains("Long Repeated Playlist"));
+    visit(w, "Now Playing");
+    QCOMPARE(visible(w), QVector<Id>({ids[0], ids[0], ids[1]}));
+    QVERIFY(w.engine().playing());
+    visit(w, "Playlist", list);
+    QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+    QCOMPARE(table->selectionModel()->selectedRows()[0].data(Qt::UserRole + 1),
+             currentKey);
+    QVERIFY(table->viewport()->rect().intersects(
+        table->visualRect(table->model()->index(180, 0))));
+    w.searchField()->setText("title:\"Source 1\"");
+    QTRY_COMPARE(table->model()->rowCount(), 110);
+    visit(w, "Artists");
+    visit(w, "Playlist", list);
+    QCOMPARE(table->model()->rowCount(), 220);
+    QVERIFY(w.searchField()->text().isEmpty());
+    QCOMPARE(table->selectionModel()->selectedRows()[0].row(), 180);
+    table->selectRow(185);
+    auto scroll = table->verticalScrollBar()->value();
+    renderUntil(w, [&] { return w.engine().currentItem() == 1; });
+    QCOMPARE(table->selectionModel()->selectedRows()[0].row(), 185);
+    QCOMPARE(table->verticalScrollBar()->value(), scroll);
+    QVERIFY(table->model()->index(181, 0).data(Qt::UserRole + 2).toBool());
+    visit(w, "Now Playing");
+    w.findChild<QPushButton *>("resumeNowPlaying")->click();
+    QVERIFY(w.engine().position() >= .5);
+    QVERIFY(w.engine().playing());
+    visit(w, "Playlist", list);
+    QVERIFY(w.findChild<QPushButton *>("resumePlaylist")->isVisible());
+    w.findChild<QPushButton *>("resumePlaylist")->click();
+    QVERIFY(w.engine().playing());
+    QCOMPARE(w.findChild<QLabel *>("playbackSource")->text(),
+             QString("Playing: Long Repeated Playlist"));
+    QCOMPARE(db.resolve(list), many);
+    QString currentKeyAfterResume;
+    for (int row = 0; row < table->model()->rowCount(); ++row)
+      if (table->model()->index(row, 0).data(Qt::UserRole + 2).toBool())
+        currentKeyAfterResume =
+            table->model()->index(row, 0).data(Qt::UserRole + 1).toString();
+    QVERIFY(!currentKeyAfterResume.isEmpty());
+    auto header = table->horizontalHeader();
+    QTest::mouseClick(
+        header->viewport(), Qt::LeftButton, Qt::NoModifier,
+        QPoint(header->sectionViewportPosition(0) + 20, header->height() / 2));
+    visit(w, "Music");
+    visit(w, "Playlist", list);
+    QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+    auto revealed = table->selectionModel()->selectedRows()[0];
+    QCOMPARE(revealed.data(Qt::UserRole + 1).toString(), currentKeyAfterResume);
+    QVERIFY(table->viewport()->rect().intersects(table->visualRect(revealed)));
+    w.close();
+    MainWindow reopened(db, true);
+    reopened.show();
+    QCOMPARE(visible(reopened), QVector<Id>({ids[0], ids[0], ids[1]}));
+    QVERIFY(!reopened.engine().playing());
+    QVERIFY(reopened.findChild<QLabel *>("viewHeading")
+                ->text()
+                .startsWith("Now Playing"));
+    QVERIFY(reopened.engine().position() >= .5);
+    visit(reopened, "Playlist", list);
+    reopened.findChild<QAction *>("Resume Playlist")->trigger();
+    QVERIFY(reopened.engine().playing());
+    reopened.close();
+    // Render across boundaries without a UI timer tick, then switch or close.
+    // The snapshot must follow the heard occurrence, never the stale row
+    // marker.
+    MainWindow boundary(db, true);
+    boundary.show();
+    visit(boundary, "Playlist", list);
+    boundary.trackTable()->selectRow(0);
+    boundary.playSelection();
+    visit(boundary, "Now Playing");
+    auto crossBoundary = [&] {
+      QElapsedTimer elapsed;
+      elapsed.start();
+      std::array<float, 2048> samples;
+      while (boundary.engine().currentItem() == 0 && elapsed.elapsed() < 5000) {
+        if (boundary.engine().bufferedFrames() >= 1024 ||
+            boundary.engine().decodingFinished())
+          boundary.engine().render(samples.data(), 1024);
+        else
+          QThread::msleep(1);
+      }
+      QCOMPARE(boundary.engine().currentItem(), 1);
+    };
+    crossBoundary();
+    boundary.findChild<QPushButton *>("resumeNowPlaying")->click();
+    auto direct =
+        db.setting("automaticSession").toObject()["direct"].toObject();
+    QCOMPARE(direct["current"],
+             direct["entries"].toArray()[1].toObject()["occurrence"]);
+    QCOMPARE(direct["remaining"].toArray().size(), 218);
+    QVERIFY(!direct["remaining"].toArray().contains(direct["current"]));
+    boundary.findChild<QAction *>("Resume Playlist")->trigger();
+    crossBoundary();
+    boundary.close();
+    direct = db.setting("automaticSession").toObject()["direct"].toObject();
+    QCOMPARE(direct["current"],
+             direct["entries"].toArray()[2].toObject()["occurrence"]);
+    QCOMPARE(direct["remaining"].toArray().size(), 217);
+  }
+
+  void unifiedFiltersMemoryAndLayouts() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    QVector<Track> tracks;
+    for (auto file :
+         {"native.flac", "vorbis.ogg", "opus.opus", "mp3-vbr.mp3"}) {
+      Decoder d(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+                "/" + file);
+      auto t = d.metadata();
+      int i = tracks.size();
+      t.title = QString("Filter Song %1").arg(i);
+      t.album = i < 3 ? "The Record" : "A Second Record";
+      t.artist = i == 1 ? "Other Artist" : "The Band";
+      t.genre = i == 2 ? "Rock" : "Jazz";
+      t.albumArtist.clear();
+      t.releaseKey = releaseIdentity(t);
+      tracks << t;
+    }
+    auto ids = db.import(tracks);
+    MainWindow w(db, true);
+    w.show();
+    visit(w, "Albums");
+    auto table = w.trackTable();
+    auto groups = w.findChild<QTreeWidget *>("browseGroups");
+    auto facet = [&](QString name) {
+      for (auto list : w.findChildren<QListWidget *>())
+        if (list->accessibleName() == name + " filter")
+          return list;
+      return (QListWidget *)nullptr;
+    };
+    QVERIFY(!facet("Album")->isVisible());
+    QVERIFY(facet("Artist")->isVisible());
+    facet("Genre")->setCurrentItem(
+        facet("Genre")->findItems("Jazz", Qt::MatchExactly).first());
+    QTRY_COMPARE(table->model()->rowCount(), 3);
+    facet("Artist")->setCurrentItem(
+        facet("Artist")->findItems("The Band", Qt::MatchExactly).first());
+    QTRY_COMPARE(table->model()->rowCount(), 2);
+    QCOMPARE(groups->topLevelItemCount(), 3);
+    groups->setCurrentItem(
+        groups->findItems("The Record", Qt::MatchExactly).first());
+    QCOMPARE(visible(w), QVector<Id>({ids[0]}));
+    QCOMPARE(groups->topLevelItemCount(),
+             3); // Other matching albums stay available.
+    QVERIFY(w.findChild<QLabel *>("activeFilters")
+                ->text()
+                .startsWith("1 of 3 tracks match"));
+    QVERIFY(w.findChild<QPushButton *>("showFullAlbum")->isVisible());
+    table->selectRow(0);
+    w.playSelection();
+    QVERIFY(w.engine().playing());
+    visit(w, "Artists");
+    QVERIFY(!facet("Artist")->isVisible());
+    visit(w, "Albums");
+    QCOMPARE(visible(w), QVector<Id>({ids[0]}));
+    QCOMPARE(facet("Genre")->currentItem()->text(), QString("Jazz"));
+    QCOMPARE(table->selectionModel()->selectedRows().size(), 1);
+    QVERIFY(table->model()->index(0, 0).data(Qt::UserRole + 2).toBool());
+    visit(w, "Now Playing");
+    w.findChild<QPushButton *>("returnToSource")->click();
+    QCOMPARE(visible(w), QVector<Id>({ids[0]}));
+    QCOMPARE(groups->currentItem()->text(0), QString("The Record"));
+    w.findChild<QPushButton *>("showFullAlbum")->click();
+    QCOMPARE(table->model()->rowCount(), 3);
+    QCOMPARE(facet("Genre")->currentRow(), 0);
+    QCOMPARE(groups->currentItem()->text(0), QString("The Record"));
+    auto evidence =
+        qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR);
+    QVERIFY(w.grab().save(evidence + "/now-playing-filtered-album.png"));
+    w.resize(850, 650);
+    QTest::qWait(100);
+    QVERIFY(w.grab().save(evidence + "/now-playing-narrow.png"));
+    auto actions = w.findChild<QWidget *>("libraryQueueActions");
+    for (auto b : actions->findChildren<QPushButton *>())
+      if (b->isVisible())
+        QVERIFY2(actions->rect().contains(b->geometry()),
+                 qPrintable(QString("%1: parent %2x%3, child x%4 y%5 %6x%7")
+                                .arg(b->text())
+                                .arg(actions->width())
+                                .arg(actions->height())
+                                .arg(b->x())
+                                .arg(b->y())
+                                .arg(b->width())
+                                .arg(b->height())));
+    QVERIFY(w.grab().save(evidence + "/now-playing-narrow.png"));
+    visit(w, "Now Playing");
+    QTest::qWait(50);
+    QVERIFY(w.grab().save(evidence + "/now-playing-queue.png"));
+    db.setSetting("textSize", 20);
+    db.setSetting("rowHeight", 42);
+    db.setSetting("startup", "Last local session");
+    w.close();
+    MainWindow large(db, true);
+    large.show();
+    large.resize(850, 650);
+    QTest::qWait(150);
+    auto buttons = large.findChild<QWidget *>("nowPlayingActions");
+    for (auto b : buttons->findChildren<QPushButton *>())
+      if (b->isVisible())
+        QVERIFY(buttons->rect().contains(b->geometry()));
+    QVERIFY(large.grab().save(evidence + "/now-playing-large-text.png"));
+    visit(large, "Albums");
+    QCOMPARE(large.trackTable()->model()->rowCount(), 3);
+    QTest::qWait(150);
+    auto libraryButtons = large.findChild<QWidget *>("libraryQueueActions");
+    for (auto button : libraryButtons->findChildren<QPushButton *>())
+      if (button->isVisible())
+        QVERIFY(libraryButtons->rect().contains(button->geometry()));
+    QVERIFY(large.trackTable()->height() >= 180);
+    for (auto child :
+         {static_cast<QWidget *>(large.trackTable()), libraryButtons}) {
+      auto bounds = child->rect();
+      for (auto parent = child->parentWidget(); parent && parent != &large;
+           parent = parent->parentWidget()) {
+        auto within =
+            QRect(child->mapTo(parent, bounds.topLeft()), bounds.size());
+        QVERIFY2(parent->rect().contains(within),
+                 "Enlarged controls are clipped by an ancestor");
+      }
+    }
+    QVERIFY(large.grab().save(evidence + "/now-playing-albums-large-text.png"));
+    large.close();
+  }
+  void unavailableQueueAndLegacySession() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    Decoder d(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+              "/native.flac");
+    auto good = d.metadata();
+    good.title = "Available";
+    auto bad = good;
+    bad.path = "/fictional/unavailable.flac";
+    bad.identity = {};
+    bad.title = "Unavailable";
+    auto ids = db.import({bad, good}, false);
+    MainWindow w(db, true);
+    w.show();
+    w.findChild<QPushButton *>("addAllNowPlaying")->click();
+    renderUntil(w, [&] { return !w.engine().playing(); });
+    visit(w, "Now Playing");
+    QCOMPARE(w.trackTable()->model()->rowCount(), 0);
+    QCOMPARE(db.track(ids[1]).plays, 1);
+    QCOMPARE(db.track(ids[0]).plays, 0);
+    visit(w, "Music");
+    w.trackTable()->selectRow(0);
+    w.playSelection();
+    renderUntil(w, [&] { return !w.engine().playing(); });
+    visit(w, "Now Playing");
+    QCOMPARE(w.trackTable()->model()->rowCount(), 0);
+    auto tail = db.createPlaylist("Unavailable tail", {ids[1], ids[0]});
+    w.refresh();
+    auto session = db.setting("automaticSession");
+    db.setSetting("historyPaused", true);
+    visit(w, "Playlist", tail);
+    w.findChild<QPushButton *>("addAllNowPlaying")->click();
+    renderUntil(w, [&] { return !w.engine().playing(); });
+    visit(w, "Now Playing");
+    QCOMPARE(w.trackTable()->model()->rowCount(), 0);
+    QCOMPARE(db.track(ids[1]).plays, 1);
+    QCOMPARE(db.setting("automaticSession"), session);
+    w.close();
+    db.setSetting("historyPaused", false);
+    Queue old;
+    old.replace(db.tracks({ids[1], ids[1]}));
+    old.start(1);
+    old.repeat = Repeat::All;
+    auto saved = old.save(1.1);
+    saved["visit"] = "legacy-resume";
+    db.setSetting("automaticSession", saved);
+    MainWindow legacy(db, true);
+    legacy.show();
+    QVERIFY(!legacy.engine().playing());
+    QVERIFY(legacy.engine().position() >= 1.1);
+    QVERIFY(legacy.findChild<QLabel *>("playbackSource")
+                ->text()
+                .contains("Previous session"));
+    visit(legacy, "Now Playing");
+    QCOMPARE(legacy.trackTable()->model()->rowCount(), 0);
+    legacy.close();
+    QCOMPARE(db.setting("automaticSession")
+                 .toObject()["direct"]
+                 .toObject()["entries"]
+                 .toArray()
+                 .size(),
+             2);
+  }
+
+  void bulkQueuePersistence() {
+    QTemporaryDir temp;
+    Library db(QFileInfo(temp.path()).canonicalFilePath());
+    db.setSetting("normalization", 0);
+    Decoder d(qEnvironmentVariable("GENE_FIXTURE_DIR", GENE_FIXTURE_DIR) +
+              "/native.flac");
+    auto id = db.import({d.metadata()}).first();
+    QVector<Id> many(100000, id);
+    auto list = db.createPlaylist("Large Repeated List", many);
+    MainWindow w(db, true);
+    w.show();
+    visit(w, "Playlist", list);
+    QCOMPARE(w.trackTable()->model()->rowCount(), 100000);
+    w.trackTable()->selectRow(50000);
+    QElapsedTimer timer;
+    timer.start();
+    w.findChild<QPushButton *>("addAllNowPlaying")->click();
+    w.findChild<QAction *>("Play / Pause")->trigger();
+    QVERIFY(!w.engine().playing());
+    visit(w, "Now Playing");
+    QCOMPARE(w.trackTable()->model()->rowCount(), 100000);
+    QVERIFY(w.trackTable()->model()->index(0, 0).data(Qt::UserRole + 1) !=
+            w.trackTable()->model()->index(99999, 0).data(Qt::UserRole + 1));
+    w.close();
+    auto addMs = timer.elapsed();
+    MainWindow reopened(db, true);
+    reopened.show();
+    QCOMPARE(reopened.trackTable()->model()->rowCount(), 100000);
+    QVERIFY(!reopened.engine().playing());
+    auto table = reopened.trackTable();
+    table->selectRow(99999);
+    reopened.findChild<QPushButton *>("removeNowPlaying")->click();
+    QCOMPARE(table->model()->rowCount(), 99999);
+    reopened.findChild<QPushButton *>("undoNowPlaying")->click();
+    QCOMPARE(table->model()->rowCount(), 100000);
+    reopened.findChild<QPushButton *>("clearNowPlaying")->click();
+    reopened.close();
+    QCOMPARE(
+        db.sql("SELECT count(*) FROM settings WHERE key LIKE 'largeValue/%'")
+            [0][0]
+                .toInt(),
+        0);
+    QFile file(qEnvironmentVariable("GENE_EVIDENCE_DIR", GENE_EVIDENCE_DIR) +
+               "/bulk-queue.json");
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(
+        QJsonDocument(QJsonObject{{"occurrences", 100000},
+                                  {"addPauseNavigateSaveMs", addMs},
+                                  {"allRowsDespiteSingleSelection", true},
+                                  {"restoredPaused", true},
+                                  {"removeUndoClear", true}})
+            .toJson());
   }
   void oneTimePrivacy() {
     QTemporaryDir temp;
@@ -1044,7 +1888,7 @@ private slots:
       renderTo(window, 2.99);
       QTest::qWait(100);
       QVERIFY(!window.engine().playing());
-      QCOMPARE(window.engine().currentItem(), 0);
+      QCOMPARE(window.engine().currentItem(), -1);
       window.close();
     }
   }

@@ -41,6 +41,44 @@ class AudioTests : public QObject {
   Q_OBJECT
   QJsonArray results;
 private slots:
+  void queuedResumeOffsets() {
+    Decoder a(fixture("native.flac")), b(fixture("vorbis.ogg"));
+    AudioEngine engine(true);
+    DspSettings settings;
+    settings.volume = 1;
+    engine.settings(
+        settings, 0,
+        1.0); // A resume offset suppresses crossfade for that boundary.
+    engine.load({{"first", a.metadata()}, {"resumed", b.metadata(), 1.25}},
+                2.5);
+    QTRY_VERIFY_WITH_TIMEOUT(engine.bufferedFrames() > 4096, 5000);
+    engine.play();
+    QMap<int, double> listened, firstPosition;
+    QSet<int> ended;
+    std::array<float, 2048> block;
+    QElapsedTimer timer;
+    timer.start();
+    while (engine.playing() && timer.elapsed() < 5000) {
+      if (engine.bufferedFrames() >= 1024 || engine.decodingFinished())
+        engine.render(block.data(), 1024);
+      for (auto event : engine.events()) {
+        listened[event.item] += event.listened;
+        if (!firstPosition.contains(event.item))
+          firstPosition[event.item] = event.position;
+        if (event.ended)
+          ended.insert(event.item);
+      }
+      QTest::qWait(1);
+    }
+    QVERIFY(!engine.playing());
+    QVERIFY(engine.takeError().isEmpty());
+    QVERIFY(std::abs(listened[0] - .5) < .001);
+    QVERIFY(std::abs(listened[1] - 1.75) < .001);
+    QVERIFY(firstPosition[0] >= 2.5);
+    QVERIFY(firstPosition[1] >= 1.25 && firstPosition[1] < 1.3);
+    QCOMPARE(ended, QSet<int>({0, 1}));
+    QCOMPARE(engine.underruns(), quint64(0));
+  }
   void matrix_data() {
     QTest::addColumn<QString>("name");
     for (auto n : {"mp3-cbr.mp3",       "mp3-vbr.mp3",       "vorbis.ogg",
