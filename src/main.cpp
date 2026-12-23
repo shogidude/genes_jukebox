@@ -38,7 +38,8 @@ int main(int argc, char **argv) {
 #endif
   app.setApplicationName("Gene’s Jukebox");
   app.setOrganizationName("GenesJukebox");
-  app.setApplicationVersion("0.1.0");
+  app.setApplicationVersion(GENE_APP_VERSION);
+  app.setWindowIcon(QIcon(":/app-icon.png"));
   QCommandLineParser parser;
   parser.setApplicationDescription(
       "An independent, offline music collection player.");

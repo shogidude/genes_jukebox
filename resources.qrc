@@ -1,1 +1,1 @@
-<RCC><qresource prefix="/"><file alias="help.md">docs/help.md</file><file alias="placeholder.png">resources/placeholder.png</file></qresource></RCC>
+<RCC><qresource prefix="/"><file alias="help.md">docs/help.md</file><file alias="placeholder.png">resources/placeholder.png</file><file alias="app-icon.png">resources/app-icon.png</file></qresource></RCC>

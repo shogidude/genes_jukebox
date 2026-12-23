@@ -80,6 +80,41 @@ def main():
         run('cmake', '--build', D/'build/ebur128', '--parallel', JOBS)
         run('cmake', '--install', D/'build/ebur128')
         (D/'build/ebur128/deployment-v2.complete').touch()
+    # Encoding is separate from the decoder-only FFmpeg build. Only shared
+    # libraries are installed; no command-line encoder or CD utility is shipped.
+    for source, options in (
+        ('libogg-1.3.6', []),
+        ('libvorbis-1.3.7', ['--disable-examples']),
+        ('lame-3.100', ['--disable-frontend', '--disable-decoder'])):
+        b = D/'build'/source; b.mkdir(exist_ok=True)
+        if (b/'cd-ripping-v1.complete').exists(): continue
+        ENV['PKG_CONFIG_PATH'] = str(PREFIX/'lib/pkgconfig')
+        ENV['CPPFLAGS'] = '-I'+str(PREFIX/'include')
+        ENV['LDFLAGS'] = '-L'+str(PREFIX/'lib')
+        if platform.system() == 'Darwin':
+            ENV['CFLAGS'] = '-O2 -mmacosx-version-min=13.0'
+            ENV['LDFLAGS'] += ' -mmacosx-version-min=13.0'
+        args = [D/'src'/source/'configure', '--prefix='+str(PREFIX),
+                '--enable-shared', '--disable-static', *options]
+        if source.startswith('lame') and platform.system() == 'Darwin':
+            args += ['--build='+('aarch64' if platform.machine() == 'arm64' else platform.machine())+'-apple-darwin']
+        make_flags = []
+        if source.startswith('libvorbis') and platform.system() == 'Darwin':
+            # Override obsolete -force_cpusubtype_ALL added by upstream's
+            # configure; keep the retained source archive unmodified.
+            make_flags = ['CFLAGS='+ENV['CFLAGS']+' -fPIC -DUSE_MEMORY_H']
+        if source.startswith('lame') and platform.system() == 'Darwin':
+            # The upstream export list includes disabled decoder functions and
+            # an obsolete, undefined compatibility symbol. Modern ld rejects it.
+            exports = b/'encoder-symbols.txt'
+            exports.write_text('\n'.join(line for line in (D/'src'/source/'include/libmp3lame.sym').read_text().splitlines()
+                if not line.startswith(('hip_', 'lame_decode')) and line != 'lame_init_old')+'\n')
+            make_flags = ['libmp3lame_la_LDFLAGS=-version-info 0:0 -export-symbols '+str(exports)+' -no-undefined']
+        (b/'build-options.json').write_text(json.dumps({'configure':list(map(str,args)), 'makeFlags':make_flags},indent=2))
+        run(*args, cwd=b)
+        run('make', '-j'+JOBS, *make_flags, cwd=b)
+        run('make', 'install', *make_flags, cwd=b)
+        (b/'cd-ripping-v1.complete').touch()
     print('Dependencies ready in', PREFIX)
 
 if __name__ == '__main__': main()

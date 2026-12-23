@@ -30,6 +30,7 @@ profile.lock
 *.[mM]3[uU]8
 *.log
 *.log.*
+.gene-rip-*.part
 
 # Local environment files, credentials, and private signing material.
 .env

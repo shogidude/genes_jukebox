@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mainwindow.h"
+#include "cdripdialog.h"
 #include "coverdialog.h"
 #include "rules.h"
 #include "visualizer.h"
@@ -722,6 +723,9 @@ void MainWindow::menus() {
     auto p = QFileDialog::getOpenFileName(this, "Open once for playback");
     if (!p.isEmpty())
       openOnce(p);
+  });
+  action(f, "Rip Audio CD…", "", [this] {
+    showCdRipper();
   });
   action(f, "Import M3U8…", "", [&] {
     auto p = QFileDialog::getOpenFileName(this, "Import local playlist", {},
@@ -2798,6 +2802,16 @@ void MainWindow::restoreLayout() {
   cover->setVisible(db.setting("cover", true).toBool());
 }
 void MainWindow::closeEvent(QCloseEvent *e) {
+  if (cdRipDialog && cdRipDialog->isBusy()) {
+    if (!quittingAfterRip) {
+      quittingAfterRip = true;
+      connect(cdRipDialog, &QObject::destroyed, this, [this] {
+        QTimer::singleShot(0, this, &QWidget::close);
+      });
+    }
+    cdRipDialog->cancelAndClose(); e->ignore(); return;
+  }
+  if (cdRipDialog) cdRipDialog->close();
   if (backgroundLookup)
     backgroundLookup->pause();
   for (auto dialog :
@@ -2833,6 +2847,10 @@ void MainWindow::dropEvent(QDropEvent *e) {
       openOnce(path);
   });
   e->acceptProposedAction();
+}
+void MainWindow::showCdRipper(QString worker, QStringList arguments) {
+  if (!cdRipDialog) cdRipDialog = new CdRipDialog(this,std::move(worker),std::move(arguments));
+  cdRipDialog->show(); cdRipDialog->raise(); cdRipDialog->activateWindow();
 }
 void MainWindow::showAbout() {
   Dialogs::message(

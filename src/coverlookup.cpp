@@ -126,7 +126,8 @@ void CoverHttp::attempt(QUrl u, qsizetype limit, Done done, quint64 token,
         QNetworkRequest request(u);
         request.setHeader(
             QNetworkRequest::UserAgentHeader,
-            "GenesJukebox/0.1.0 (https://github.com/shogidude/genes_jukebox)");
+            "GenesJukebox/" GENE_APP_VERSION
+            " (https://github.com/shogidude/genes_jukebox)");
         request.setRawHeader("Accept",
                              "application/json, image/jpeg, image/png");
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,

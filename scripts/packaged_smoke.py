@@ -2,18 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the actual relocated bundle and its production UI test helpers offline."""
 import array,hashlib,json,math,os,pathlib,platform,shutil,subprocess,tarfile,tempfile,time
+from package_metadata import package_stem,project_version
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 
 def main():
     system=platform.system();arch=platform.machine();stage=ROOT/'dist'/f'personal-{system.lower()}-{arch}'
     if not stage.is_dir():raise RuntimeError('Build and package first: .tools/bin/python scripts/package.py')
-    archive=ROOT/'dist'/f'GenesJukebox-0.1.0-{system.lower()}-{arch}-personal.tar.gz'
+    archive=ROOT/'dist'/(package_stem(system,arch)+'.tar.gz')
     if not archive.is_file():raise RuntimeError('Missing packaged archive: '+str(archive))
     evidence=pathlib.Path(os.environ.get('GENE_PACKAGE_EVIDENCE_DIR',str(ROOT/'docs/evidence'/f'packaged-{system.lower()}-{arch}')));evidence.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='gene-package-check-') as temporary:
         clean=pathlib.Path(temporary).resolve();bundle=clean/'installed'
         with tarfile.open(archive) as packed:packed.extractall(clean/'unpacked',filter='data')
-        shutil.move(clean/'unpacked'/stage.name,bundle)
+        disk_image=None
+        if system=='Darwin':
+            from macos_dmg import APP_NAME,install_from_dmg
+            bundle=clean/'Applications'
+            disk_image=install_from_dmg(ROOT/'dist'/(package_stem(system,arch)+'.dmg'),
+                bundle/APP_NAME,clean/'unpacked'/stage.name/APP_NAME,project_version())
+        else:
+            shutil.move(clean/'unpacked'/stage.name,bundle)
         fixtures=clean/'generated-media';shutil.copytree(ROOT/'tests/fixtures',fixtures)
         output=clean/'results';output.mkdir();(clean/'home').mkdir();(clean/'tmp').mkdir()
         env={k:v for k,v in os.environ.items() if not k.startswith(('DYLD_','LD_','QT_','GENE_'))}
@@ -36,6 +44,8 @@ def main():
         if system=='Darwin':launchenv['DYLD_PRINT_LIBRARIES']='1'
         launch=run([executable,'--profile',clean/'first-profile','--create-profile','--test-sink','--quit-after','600'],environment=launchenv)
         (evidence/'launch.txt').write_text(launch.stdout+launch.stderr)
+        actual_version=run([executable,'--version']).stdout.strip()
+        if actual_version!='Gene’s Jukebox '+project_version():raise RuntimeError('Packaged executable version is stale: '+actual_version)
         if str(ROOT/'.deps') in launch.stderr:raise RuntimeError('Launch loaded a checkout dependency')
         run([executable,'--profile',clean/'first-profile','--test-sink','--quit-after','300'])
         manifest=json.loads((fixtures/'manifest.json').read_text());results=[]
@@ -57,7 +67,7 @@ def main():
                 if not seek['finite'] or seek['rms']<.04 or abs(seek['frames']/48000-(duration-at))>.15:raise RuntimeError('Packaged seek failed: '+name)
                 seeks.append({'seconds':at,'frames':seek['frames']})
             results.append({'file':name,'codec':report['codec'],'frames':report['frames'],'duration':duration,'rms':report['rms'],'markerAmplitudes':markers,'seeks':seeks})
-        for name in ('gene-tests','gene-audio-tests','gene-ui-tests','gene-cover-tests'):
+        for name in ('gene-tests','gene-audio-tests','gene-ui-tests','gene-cover-tests','gene-cd-tests'):
             tested=run([binaries/name],timeout=300);(evidence/(name+'.txt')).write_text(tested.stdout+tested.stderr)
         native_output='blocked: no physical Linux audio device in this environment'
         desktop_env=dict(env);desktop_output=output/'desktop';desktop_output.mkdir()
@@ -75,6 +85,10 @@ def main():
         cover_args=[binaries/'gene-cover-tests','nativeDialogWorkflow']
         if system!='Darwin':cover_args=['/usr/bin/xvfb-run','-a',*cover_args]
         covers=run(cover_args,environment=desktop_env)
+        cd_args=[binaries/'gene-cd-tests','noDriveAndMenu','dialogRipCancelAndPlayback','workerCrashAndClose']
+        if system!='Darwin':cd_args=['/usr/bin/xvfb-run','-a',*cd_args]
+        cd_result=run(cd_args,environment=desktop_env)
+        (evidence/'desktop-cd-ripping.txt').write_text(cd_result.stdout+cd_result.stderr)
         (evidence/'desktop-covers.txt').write_text(covers.stdout+covers.stderr)
         (evidence/'desktop-ui.txt').write_text(desktop.stdout+desktop.stderr)
         for path in desktop_output.iterdir():shutil.copy2(path,evidence/('desktop-'+path.name))
@@ -93,8 +107,10 @@ def main():
             if hashlib.sha256((ROOT/filename).read_bytes()).hexdigest()!=digest:raise RuntimeError('Package source manifest differs: '+filename)
         report['sourceManifestMatchesCheckout']=True
         report['coverArtwork']='Storage/migration, conservative matching, throttle/retry/cancel/resume, image bounds, review/apply, local picker, undo and native dialog passed using a deterministic transport; no public API requests in this offline check.'
+        report['cdRipping']='MP3/Vorbis round trips, tags, PCM timing, file safety, failures/retries, modeless UI, concurrent playback, worker crash/cancel/cleanup and native drive enumeration passed. Physical CD reads/eject/unplug remain unverified: no optical drive available.'
         report['archiveSHA256']=hashlib.sha256(archive.read_bytes()).hexdigest()
         report['verifiedByExtractingArchive']=True
+        if disk_image:report['diskImage']=disk_image
         (evidence/'report.json').write_text(json.dumps(report,indent=2)+'\n')
         print('Packaged verification passed:',evidence/'report.json')
 if __name__=='__main__':main()

@@ -8,6 +8,7 @@
 namespace gene {
 class Visualizer;
 class CoverDialog;
+class CdRipDialog;
 class MainWindow : public QMainWindow {
   Q_OBJECT
 public:
@@ -23,6 +24,7 @@ public:
   QLineEdit *searchField() const { return search; }
   void playSelection();
   void showAbout();
+  void showCdRipper(QString worker = {}, QStringList arguments = {});
 
 protected:
   bool eventFilter(QObject *, QEvent *) override;
@@ -53,6 +55,8 @@ private:
   std::unique_ptr<CoverLookup> backgroundLookup;
   QPointer<CoverDialog> bulkCoverDialog, singleCoverDialog,
       backgroundCoverDialog;
+  QPointer<CdRipDialog> cdRipDialog;
+  bool quittingAfterRip = false;
   void updateCover();
   void updateCoverActivity();
   CoverLookup &backgroundCovers();

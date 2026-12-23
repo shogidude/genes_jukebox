@@ -2,6 +2,95 @@
 
 Implementation, runnable testing, fixes, and personal packaging are complete. Both delivered archives were extracted outside the checkout and verified. The original Apache LICENSE and supplied design were preserved. The owner subsequently authorized committing and pushing the current source to the configured repository. Binary release publication and hosted CI execution are outside this delivery.
 
+## Completed owner goal: audio-CD ripping
+
+Implemented File → Rip Audio CD with a modeless window, native Mac/Linux optical
+drive discovery and read-only CD audio access, per-track selection/editable tags,
+MP3/Ogg Vorbis quality presets, explicit destination, progress, cancel and eject.
+A bundled worker isolates device I/O and encoding. New private temporary files
+are checked by identity, completed streams use exclusive publication, and the
+parent cleans its remaining partials after worker exit. Closing or quitting
+cancels asynchronously; playback controls remain usable. No automatic import or
+online metadata lookup is added. Standard stereo single-session audio CDs are
+supported; the explicit disc-format limits are in `docs/cd-ripping.md`.
+
+Pinned shared LAME 3.100, libogg 1.3.6 and libvorbis 1.3.7 are built from retained
+archives. Their notices, setup options and Mac export-list/compiler overrides are
+included in packaging; FFmpeg's decoder-only/network-disabled configuration is
+unchanged. Initial encoder builds exposed obsolete upstream Mac compiler/export
+flags; the reproducible setup recipe now handles them without patching source
+archives. The audit accepts both the existing and expanded build-options records.
+
+All five source and final packaged suites pass on both platforms: 17 CD-ripping,
+12 core, 40 audio, 18 UI and 11 cover checks, with zero failures or skipped cases.
+Native CD window checks pass on Cocoa and Linux/Xvfb (8 source / 6 packaged checks
+each). Normal, narrow and enlarged layouts were inspected with fictional metadata.
+Production encoding is decoded independently by the player to verify stereo PCM,
+duration, seeking and Unicode tags; process tests cover concurrent playback,
+cancel/retry, timeout, crash, quit and partial cleanup. Actual packaged native
+drive enumeration succeeds on both platforms and returns no drives.
+
+The Mac DMG was mounted, checked, copied into an isolated Applications folder,
+ejected, then launched and reopened. Both relocated packages pass 30 decoder
+variants, dependency/license audits and denied-internet checks with zero attempts.
+Mac CoreAudio passes 17 baseline variants with zero underruns. Linux runs under
+emulation/Xvfb; no physical Linux output is claimed. A Linux source-manifest
+mismatch during final script edits was caught, repackaged and verified again.
+Archives match installed stages (237 Mac / 269 Linux files); source manifests,
+source archive, DMG report and `dist/SHA256SUMS` agree.
+
+Commands run: `./scripts/build.sh`, `./scripts/test.sh`,
+`.tools/bin/python scripts/package.py`, and
+`GENE_PACKAGE_EVIDENCE_DIR=docs/evidence/cd-ripping/<platform>-package .tools/bin/python scripts/packaged_smoke.py`.
+`./scripts/build-package.sh` repeats build/test/package/verification. Evidence,
+screenshots, failure logs, delivery summaries and repeatable integrity checks are
+under Git-ignored `docs/evidence/cd-ripping/`.
+
+Physical reads, disc errors, eject and USB unplug remain unverified because no
+optical drive is available. After connecting one, follow `docs/cd-ripping.md` with
+an isolated profile and a known audio CD. No implementation blocker remains for
+this optional feature. No owner music or profile was accessed, and no live metadata
+provider was contacted. Existing Spotify prerequisites and personal-distribution
+limits are unchanged. This update is local, uncommitted and unpublished.
+
+## Subsequent owner request: Mac installer and colorful app icon
+
+Created a compressed Mac DMG with Gene’s Jukebox.app, an Applications shortcut,
+installation/update instructions and a custom volume icon. The original colorful
+jukebox artwork is saved as `resources/app-icon.png` and a full-resolution ICNS;
+`resources/README.md` records the built-in image-generation prompt and provenance.
+The app uses it in Finder/Dock and as its Qt window icon. `build-icons.py` rebuilds
+the ICNS locally. Normal builds reuse the checked-in assets without generation
+tools or network requests.
+
+`./scripts/build-package.sh` now rebuilds, tests, packages and verifies with existing
+dependencies; `verify.sh` adds dependency setup. The CMake version controls the app,
+bundle and archive versions, and packaging rejects a stale build configuration.
+An isolated 9.8.7 version fixture exercised filenames and stale-build rejection.
+`package.py` creates the Mac DMG plus the existing archives and includes all in
+SHA256SUMS. The app can be replaced in Applications without replacing its separate
+library/profile. No owner installation, profile or music was opened or changed.
+
+Both full source and packaged suites passed: 12 core, 40 audio, 18 UI and 11 cover
+checks per platform. Mac verification mounted the actual DMG read-only, checked
+its shortcut, version, icon and strict signature, compared its app against the
+archive, copied it into an isolated Applications folder, ejected the image, then
+launched and reopened that installed copy. Packaged decoding/seeking covered 30
+variants; actual Mac CoreAudio playback covered 17 with zero underruns. Native
+Cocoa and Linux/Xvfb desktop checks passed. Both packaged runs denied internet APIs
+and observed zero attempts. Final archives/stages/source manifests, source archive,
+DMG verification report and checksums agree.
+
+Resolved installer checks included using the native macOS xattr utility and setting
+the custom-icon flag on the writable volume before compression. The Linux manifest
+guard detected a package made while that helper was changing; final sources were
+synced, repackaged and verified again. Evidence and the repeatable integrity check
+are under Git-ignored `docs/evidence/macos-installer/`; the delivery summary is also
+updated. No new blockers. Local ad-hoc signing remains in use; Apple notarization,
+public redistribution clearance, Spotify prerequisites and the earlier physical
+Linux/older-Mac hardware limitations remain outside this completed installer work.
+This update has not been committed, pushed or published.
+
 ## Subsequent owner request: clickable cover and background download
 
 Implemented left-click actions on the lower-left album image: Download Cover Automatically, Choose / Replace Cover, background review and pause. The menu targets the pictured library album. Automatic lookup has its own persistent queue, deduplicates repeated clicks, preserves existing artwork, auto-applies conservative clear matches and leaves uncertain downloaded candidates for review. All cover windows are nonmodal, so browsing and playback controls remain available. Closing background review leaves work running; pause or app exit cancels transport and keeps pending work. Reopening remains offline. Restore cancels and destroys cover controllers before replacing database IDs, preventing late requests from changing restored records. Existing bulk/replacement queues and the service throttle remain intact.

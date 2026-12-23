@@ -2,6 +2,46 @@
 
 This record separates production-code tests, actual native output, emulated Linux execution, and hardware checks that remain unavailable. All fixtures are original generated signals with fictional metadata. The owner separately authorized a read-only compatibility sample from their music folder; it is not part of the fixture set or package.
 
+## Audio-CD ripping
+
+The owner requested an optional CD ripper despite having no optical drive.
+The File menu opens a modeless window with drive/track selection, local editable
+metadata, MP3/Vorbis quality, destination, progress, cancel and eject. Native drive
+access and encoding use a bundled child process. New partial files are private and
+identified; completed tracks are published without replacing files, and unfinished
+files are cleaned after cancellation or worker failure. Existing recordings and
+the library are unchanged unless the user separately imports completed outputs.
+
+`gene-cd-tests` tests production MP3/Vorbis encoding and decoding, timing/stereo,
+Unicode tags, filename/TOC bounds, collisions/substitutions, retries/errors,
+changed discs, the no-drive/menu/folder-picker workflows, concurrent playback,
+cancel/retry, crash, timeout and app close. Native desktop subsets and the full
+suite are included in relocated package verification. Licensing checks require
+the shared encoder builds and notices. Full procedures, support boundaries and
+the explicit **unverified physical read/eject/unplug checks** are documented in
+`cd-ripping.md`. Evidence is retained under `docs/evidence/cd-ripping/`.
+
+## Mac disk image and application icon
+
+`./scripts/build-package.sh` rebuilds, tests, packages and verifies using existing
+workspace dependencies. `package.py` produces a compressed read-only Mac DMG in
+addition to the existing app archive, plus a source archive and SHA256 checksums.
+The DMG contains the finalized app, an Applications shortcut, installation/update
+instructions and its custom volume icon. Original icon assets and the generation
+prompt are recorded in `resources/README.md`; icon generation is not a build step.
+The CMake project version drives app, bundle and archive versions.
+
+On macOS, `packaged_smoke.py` verifies the image checksum, shortcut, bundle version,
+app and volume icons, custom-icon flag, strict code signature and byte/permission
+equality with the tar archive. It copies the app to an isolated Applications folder
+and ejects the volume before launching. The existing full packaged decoder,
+core/audio/UI/artwork, native desktop, CoreAudio, source-manifest and denied-network
+checks then run against that installed copy. The owner's installed app and library
+are never opened by verification. Set `GENE_PACKAGE_EVIDENCE_DIR` to retain each
+run separately; the DMG result and hash are included in `report.json`. These are
+local ad-hoc signatures; Apple notarization and public distribution remain outside
+this personal delivery.
+
 ## Clickable artwork and background cover downloads
 
 The lower-left artwork is an accessible button whose menu targets the pictured library album. Explicit automatic lookup uses a separate persistent queue, deduplicates repeated requests, fills missing artwork only, auto-applies conservative clear matches, and keeps uncertain candidates for review. Cover review/replacement windows are nonmodal. Closing background review leaves its requests running; pausing or closing the main player cancels pending transport, and startup only restores saved status. Existing bulk/replacement queues remain independent. The status includes the provider error when a service failure pauses lookup. MusicBrainz availability and the existing retry policy are unchanged.

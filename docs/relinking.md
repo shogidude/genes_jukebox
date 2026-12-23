@@ -1,5 +1,11 @@
 # Replacing shared dependencies
 
+CD ripping also dynamically links LAME, libogg, libvorbis and libvorbisenc. Replace
+their ABI-compatible libraries alongside the others or rebuild from the pinned
+archives. Encoder configure/make options and the generated macOS LAME export list
+are retained under the platform folder in `dist/corresponding-sources/`.
+`setup.py` reproduces the compiler/export overrides without patching the archives.
+
 The personal package uses dynamic Qt and FFmpeg libraries, ordinary library search paths, and only local ad-hoc macOS signatures. It has no library-validation entitlement, DRM, remote gate, installer lock, or notarization restriction. Modified LGPL components may be replaced and the application may be rebuilt. Debugging modifications, including reverse engineering for that purpose, is allowed.
 
 Retain the exact corresponding archives in `dist/corresponding-sources`, the SHA-256 lockfile, Qt configuration summary, FFmpeg configure options, and `scripts/setup.py`. Original application sources and CMake build files are in this repository. No dependency source patches were applied. The CLT header search path and Xcode-version-check configuration are recorded in setup.py; they do not modify Qt sources.

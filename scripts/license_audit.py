@@ -43,14 +43,21 @@ def audit(root,resources,binaries):
     options=json.loads((root/'.deps/build/ffmpeg/build-options.json').read_text())
     text=json.dumps(options)
     if '--disable-gpl' not in text or '--disable-nonfree' not in text or '--disable-network' not in text:raise RuntimeError('FFmpeg configuration is not the audited local LGPL configuration')
+    for encoder in ('lame-3.100','libogg-1.3.6','libvorbis-1.3.7'):
+        options=json.loads((root/'.deps/build'/encoder/'build-options.json').read_text())
+        flags=options['configure'] if isinstance(options,dict) else options
+        if '--enable-shared' not in flags or '--disable-static' not in flags:
+            raise RuntimeError('CD encoder was not built as an audited shared library: '+encoder)
+        if not (resources/'licenses'/encoder/'COPYING').is_file():
+            raise RuntimeError('Missing CD encoder license: '+encoder)
     checked=[]
     for binary in binaries:
         name=binary.name
-        allowed=re.fullmatch(r'lib(?:Qt6(?:Core|Network|Gui|Widgets|Concurrent|DBus|Test|XcbQpa)|avcodec|avformat|avutil|swresample|ebur128)(?:[.0-9a-z_-]+)',name)
-        allowed=allowed or name in {'genes-jukebox','gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer','gene-cover-tests','gene-cover-check'} or re.fullmatch(r'libq(?:cocoa|offscreen|xcb|jpeg|gif|ico|macstyle|securetransportbackend|opensslbackend)\.(?:dylib|so)',name)
+        allowed=re.fullmatch(r'lib(?:Qt6(?:Core|Network|Gui|Widgets|Concurrent|DBus|Test|XcbQpa)|avcodec|avformat|avutil|swresample|ebur128|mp3lame|vorbis|vorbisenc|ogg)(?:[.0-9a-z_-]+)',name)
+        allowed=allowed or name in {'genes-jukebox','gene-ui-tests','gene-tests','gene-audio-tests','gene-native-check','gene-crash-writer','gene-cover-tests','gene-cover-check','gene-cd-worker','gene-cd-tests'} or re.fullmatch(r'libq(?:cocoa|offscreen|xcb|jpeg|gif|ico|macstyle|securetransportbackend|opensslbackend)\.(?:dylib|so)',name)
         allowed=allowed or name in {'libcomposeplatforminputcontextplugin.so','libibusplatforminputcontextplugin.so'}
         if not allowed:raise RuntimeError('Unreviewed bundled binary: '+name)
         checked.append({'file':str(binary.relative_to(resources.parent.parent) if 'Contents' in binary.parts else binary.name),'sha256':hashlib.sha256(binary.read_bytes()).hexdigest() if name!='genes-jukebox' else 'See final archive checksum and packaged verification report'})
-    report={'personalPackageDependencyCheck':'passed','publicRedistribution':'withheld pending codec/patent and distribution review','qtRuntimeAttributions':len(inventory),'binaryFiles':checked,'buildTools':'Qt build tools and their GPL-with-exception licenses are not player runtimes','licenseChoices':{'Qt':'LGPL-3.0-only','FFmpeg':'LGPL-2.1-or-later','miniaudio':'MIT','FreeType':'FTL','libdbus headers':'AFL-2.1'}}
+    report={'personalPackageDependencyCheck':'passed','publicRedistribution':'withheld pending codec/patent and distribution review','qtRuntimeAttributions':len(inventory),'binaryFiles':checked,'buildTools':'Qt build tools and their GPL-with-exception licenses are not player runtimes','licenseChoices':{'Qt':'LGPL-3.0-only','FFmpeg':'LGPL-2.1-or-later','miniaudio':'MIT','FreeType':'FTL','libdbus headers':'AFL-2.1','LAME':'LGPL-2.0-or-later','libogg':'BSD-3-Clause','libvorbis':'BSD-3-Clause'}}
     (resources/'dependency-audit.json').write_text(json.dumps(report,indent=2)+'\n')
     return report
